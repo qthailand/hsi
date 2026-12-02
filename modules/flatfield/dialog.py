@@ -54,13 +54,19 @@ _GUIDE_COLOR = "#2A9D8F"
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FlatFieldDialog", "FlatFieldViewDialog", "FlatFieldCombineDialog", "DEFAULT_SEAM_PERCENT"]
+__all__ = ["FlatFieldDialog", "FlatFieldViewDialog", "FlatFieldCombineDialog", "DEFAULT_SEAM_PERCENT",
+           "FLATFIELD_ROW_GATE_PERCENT"]
 
 _QC_COLORS = {"ok": "#2A9D8F", "warn": "#C77D00", "error": "#D1495B"}
 _QC_MARKS = {"ok": "✓", "warn": "!", "error": "✕"}
 
 #: Default joint threshold (%): a slit row this far from what its neighbours predict is interpolated.
 DEFAULT_SEAM_PERCENT = 3.0
+#: Default row gate (%) of a flat-field ROI. Wider than a reference panel's: a joint across one
+#: column of pieces makes its row two-level, and a 5 % gate keeps whichever level holds the row's
+#: median - on a real scan often the joint, dropping the clean column. The joint is the joint
+#: search's to find (it also measures the curled edges beside it from the clean column).
+FLATFIELD_ROW_GATE_PERCENT = 15.0
 _NO_STORE = "No camera profile is open: the flat-field profile cannot be stored"
 
 
@@ -93,6 +99,12 @@ class FlatFieldDialog(RadiometricReferenceDialog):
                 for w in widgets + ([label.widget()] if label is not None else []):
                     if w is not None:
                         w.hide()
+        self.gate_spin.blockSignals(True)              # the ROI is cleaned once the dialog is built
+        self.gate_spin.setValue(FLATFIELD_ROW_GATE_PERCENT)
+        self.gate_spin.blockSignals(False)
+        self.gate_spin.setToolTip("Pixels whose brightness differs more than this from the median of their slit "
+                                  "row's ROI pixels are left out (shadow, bevel). Wide for a flat-field target: "
+                                  "joints between its pieces stay in, for the joint threshold to find.")
         self.seam_spin = QDoubleSpinBox()
         self.seam_spin.setRange(0.0, 50.0)
         self.seam_spin.setDecimals(1)
@@ -200,7 +212,8 @@ class FlatFieldDialog(RadiometricReferenceDialog):
         numbers = self.quality.numbers if self.quality else {}
         html += (f"<div style='color:#5E6A7D;margin-top:6px'>ROI {numbers.get('final_px', 0)} px of "
                  f"{numbers.get('drawn_px', 0)} drawn · saturated {numbers.get('saturated_px', 0)} · "
-                 f"inset {numbers.get('inset_removed_px', 0)} · other material "
+                 f"inset {numbers.get('inset_removed_px', 0)} · background "
+                 f"{numbers.get('background_removed_px', 0)} · other material "
                  f"{numbers.get('spectral_removed_px', 0)} · row gate {numbers.get('gate_removed_px', 0)}</div>")
         self.qc_label.setText(html)
         self.create_btn.setEnabled(not self.problems())
@@ -250,6 +263,7 @@ class FlatFieldDialog(RadiometricReferenceDialog):
         info = {"source": f"scan {started}" if started else "scan", "roi": self.roi_description(),
                 "qc": dict(self.quality.numbers), "seam_threshold": seam if seam > 0 else None,
                 "seam_rows": [int(r) for r in result["seam_rows"]],
+                "curled": [[int(v) for v in edge] for edge in result.get("curled", [])],
                 "steps": [[int(row), round(float(step), 4)] for row, step in result["steps"]],
                 "extrapolated_rows": int(result["extrapolated_rows"]),
                 "invalid_bands": int(result["invalid_bands"]),

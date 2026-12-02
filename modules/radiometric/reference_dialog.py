@@ -930,7 +930,8 @@ class RadiometricReferenceDialog(QDialog):
         numbers = self.quality.numbers if self.quality else {}
         html += (f"<div style='color:#5E6A7D;margin-top:6px'>ROI {numbers.get('final_px', 0)} px of "
                  f"{numbers.get('drawn_px', 0)} drawn · saturated {numbers.get('saturated_px', 0)} · "
-                 f"inset {numbers.get('inset_removed_px', 0)} · other material "
+                 f"inset {numbers.get('inset_removed_px', 0)} · background "
+                 f"{numbers.get('background_removed_px', 0)} · other material "
                  f"{numbers.get('spectral_removed_px', 0)} · row gate {numbers.get('gate_removed_px', 0)}</div>")
         self.qc_label.setText(html)
         self.create_btn.setEnabled(not self.problems())

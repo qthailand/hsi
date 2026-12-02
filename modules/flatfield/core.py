@@ -34,7 +34,7 @@ import numpy as np
 
 __all__ = ["compute_flatfield", "combine_flatfields", "plan_next_scan", "apply_flatfield", "evening_factors", "check_profile",
            "DEFAULT_MIN_COVERAGE", "DEFAULT_MAX_SATURATED", "DEFAULT_STEP_THRESHOLD", "DEFAULT_COMBINE_PAD",
-           "DEFAULT_STRAY_SIGMA", "DEFAULT_LAMP_RESIDUAL"]
+           "DEFAULT_STRAY_SIGMA", "DEFAULT_LAMP_RESIDUAL", "DEFAULT_SEAM_PARTS"]
 
 #: Smallest share of the slit rows the target must cover (the rest is interpolated or held).
 DEFAULT_MIN_COVERAGE = 0.5
@@ -52,6 +52,19 @@ DEFAULT_LAMP_RESIDUAL = 0.01
 #: Smallest robust sigma of the stray test (fraction): noiseless scans would make every tiny
 #: difference a stray.
 _STRAY_FLOOR = 0.0025
+#: Parts across the scan direction the joint search also judges on their own: a joint that crosses
+#: only part of the ROI (pieces laid side by side with staggered joints) is diluted in the mean
+#: over the whole row, and a 3 % threshold would miss it.
+DEFAULT_SEAM_PARTS = 4
+#: Fewest ROI pixels a part must have in a row for that row to be judged by its parts.
+_MIN_PART_PX = 3
+#: Rows a joint is grown by on each side, at most, while a row still departs by over half the
+#: joint threshold (the joint's soft shoulders).
+_SHOULDER_ROWS = 3
+#: Rows beside a joint a curled piece edge is followed, at most.
+_CURL_REACH = 40
+#: Smallest departure (fraction) of a part from the witness parts that counts as a curled edge.
+_CURL_TOLERANCE = 0.005
 
 
 def _neighbour_prediction(positions, values, half):
@@ -152,9 +165,223 @@ def _lasting_steps(positions, values, half, threshold):
     return sorted(located)
 
 
+#: Rows of the running median that steadies the ROI's edges before it is cut into parts.
+_PART_EDGE_ROWS = 51
+
+
+def _part_labels(box_mask, parts):
+    """Part ``0..parts-1`` of every ROI pixel by its position across the scan direction, ``-1``
+    outside the ROI.
+
+    Each row's span (first to last ROI column) is cut into ``parts`` equal widths. The spans are
+    a running median of the rows' own (:data:`_PART_EDGE_ROWS`): they follow a tilted target, but
+    not a row where the clean-up left one column of pieces out (a joint), so a part stays on the
+    same stretch of the target from row to row. A part with fewer than :data:`_MIN_PART_PX`
+    pixels in a row is left out of that row.
+    """
+    labels = np.full(box_mask.shape, -1, dtype=np.int16)
+    if parts < 2:
+        return labels
+    rows = np.where(box_mask.any(axis=1))[0]
+    if rows.size == 0:
+        return labels
+    first = np.array([np.argmax(box_mask[r]) for r in rows], dtype=np.float64)
+    last = np.array([box_mask.shape[1] - 1 - np.argmax(box_mask[r, ::-1]) for r in rows], dtype=np.float64)
+    h = _PART_EDGE_ROWS // 2
+    first_s = np.array([np.median(first[max(0, i - h):i + h + 1]) for i in range(rows.size)])
+    last_s = np.array([np.median(last[max(0, i - h):i + h + 1]) for i in range(rows.size)])
+    for i, r in enumerate(rows):
+        cols = np.nonzero(box_mask[r])[0]
+        width = max(last_s[i] - first_s[i] + 1.0, 1.0)
+        part = np.clip(np.floor((cols - first_s[i]) * parts / width), 0, parts - 1).astype(np.int16)
+        counts = np.bincount(part, minlength=parts)
+        part[counts[part] < _MIN_PART_PX] = -1
+        labels[r, cols] = part
+    return labels
+
+
+def _runs(rows):
+    """``[3, 4, 5, 9]`` as ``[(3, 5), (9, 9)]``."""
+    out = []
+    for r in sorted(int(v) for v in rows):
+        if out and r == out[-1][1] + 1:
+            out[-1][1] = r
+        else:
+            out.append([r, r])
+    return [tuple(g) for g in out]
+
+
+def _line_fit_at(x, v, at):
+    """Least-squares line through the finite ``(x, v)``, read at ``at`` (``nan`` with fewer than 3)."""
+    ok = np.isfinite(v)
+    if ok.sum() < 3:
+        return np.nan
+    slope, intercept = np.polyfit(x[ok], v[ok], 1)
+    return float(slope * at + intercept)
+
+
+def _joint_edges(means, part_means, part_counts, seam_rows, threshold):
+    """The joints' shoulders and the curled piece edges beside them, from the parts of the ROI.
+
+    Every part of a slit row is seen by the same detector row, so all parts share the camera's
+    response there; what differs between them belongs to the target. Two things beside a joint
+    are the target's, not the camera's, and are taken out here:
+
+    * shoulders: a joint is grown row by row, at most :data:`_SHOULDER_ROWS` on each side, while
+      the next row (the whole row or any part) departs by over half ``threshold`` from the line
+      through the rows beyond it; those rows join ``seam_rows``;
+    * curled edges: where only some parts have the joint (pieces laid side by side with staggered
+      joints), the others are witnesses. A jointed part is followed away from the joint, at most
+      :data:`_CURL_REACH` rows, while its level against the witnesses departs by over
+      :data:`_CURL_TOLERANCE` from that level further along its piece. On those rows it is
+      replaced by the witnesses times that level: the row stays measured, with the camera's
+      response the witnesses show.
+
+    ``means`` ``(lines, bands)`` (NaN on ``seam_rows``), ``part_means`` ``(parts, lines, bands)``
+    and ``part_counts`` ``(parts, lines)`` are changed in place.
+
+    Returns:
+        ``(seam_rows, curled)``: the joint rows with their shoulders; ``curled`` ``[(part, first,
+        last), ...]`` rows where a part was replaced.
+    """
+    parts, lines, _ = part_means.shape
+
+    def level(values):                            # log broadband level, comparable between parts
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)          # rows without a value
+            return np.log(np.nanmedian(values / norm, axis=-1))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        norm = np.nanmedian(means, axis=0)
+    s_all = level(means)
+    s_part = np.stack([level(part_means[p]) for p in range(parts)])
+    seam = set(int(r) for r in seam_rows)
+    rows = np.arange(lines)
+    half_threshold = 0.5 * float(threshold)
+
+    # ── shoulders ──
+    for a, b in _runs(seam):
+        for side, start in ((-1, a), (1, b)):
+            for k in range(1, _SHOULDER_ROWS + 1):
+                y = start + side * k
+                if not 0 <= y < lines or y in seam or not np.isfinite(s_all[y]):
+                    break
+                beyond = np.array([y + side * j for j in range(1, 9) if 0 <= y + side * j < lines
+                                   and y + side * j not in seam])
+                if beyond.size < 4:
+                    break
+                worst = 0.0
+                for s in (s_all, *s_part):
+                    predicted = _line_fit_at(beyond, s[beyond], y)
+                    if np.isfinite(predicted) and np.isfinite(s[y]):
+                        worst = max(worst, abs(np.expm1(s[y] - predicted)))
+                if worst <= half_threshold:
+                    break
+                seam.add(int(y))
+    seam_rows = sorted(seam)
+    means[seam_rows] = np.nan
+    part_means[:, seam_rows] = np.nan
+
+    # ── which parts each joint crosses ──
+    runs = _runs(seam_rows)
+    crossed = []
+    for a, b in runs:
+        out = []
+        for p in range(parts):
+            lo = [y for y in range(a - 5, a - 1) if 0 <= y < lines]
+            hi = [y for y in range(b + 2, b + 6) if 0 <= y < lines]
+            if not lo or not hi or not np.isfinite(s_part[p, lo]).any() or not np.isfinite(s_part[p, hi]).any():
+                out.append(True)                   # at the slit's end or no pixels: no witness
+                continue
+            left, right = np.nanmedian(s_part[p, lo]), np.nanmedian(s_part[p, hi])
+            inside = s_part[p, a:b + 1]
+            line = np.interp(np.arange(a, b + 1), [lo[-1], hi[0]], [left, right])
+            dip = np.nanmax(np.abs(np.expm1(inside - line))) if np.isfinite(inside).any() else np.inf
+            out.append(not dip <= half_threshold)
+        crossed.append(out)
+
+    # ── curled edges, judged against the witnesses ──
+    tol = max(_CURL_TOLERANCE, float(threshold) / 6.0)
+    replace = {}                                   # (part, row) -> (witnesses, log offset)
+    curled = []
+    for i, (a, b) in enumerate(runs):
+        jointed = [p for p in range(parts) if crossed[i][p]]
+        witnesses = [p for p in range(parts) if not crossed[i][p]]
+        if not jointed or not witnesses:
+            continue
+        w_n = part_counts[witnesses]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            w_mean = np.nansum(part_means[witnesses] * w_n[:, :, None], axis=0) / w_n.sum(axis=0)[:, None]
+            w_mean[~(w_mean > 0)] = np.nan
+            s_w = level(w_mean)
+        for p in jointed:
+            d = s_part[p] - s_w
+            d[seam_rows] = np.nan
+            # judged up to the next joint of any part: beyond a witness's own joint its level
+            # against p changes by that piece step, which is not a curl
+            for side, start in ((-1, a - 1), (1, b + 1)):
+                if side < 0:
+                    stop = max([e for j, (_, e) in enumerate(runs) if j != i and e < a], default=-1) + 1
+                    segment = np.arange(stop, start + 1)[::-1]          # outward from the joint
+                else:
+                    stop = min([s for j, (s, _) in enumerate(runs) if j != i and s > b], default=lines) - 1
+                    segment = np.arange(start, stop + 1)
+                if segment.size < 20:
+                    continue
+                n_base = min(_CURL_REACH, max(10, segment.size // 3))
+                span, base_rows = segment[:min(_CURL_REACH, segment.size - n_base)], segment[-n_base:]
+                base_rows = base_rows[np.isfinite(d[base_rows])]
+                if base_rows.size < 10 or span.size == 0:
+                    continue
+                base = float(np.median(d[base_rows]))
+                smooth = np.array([np.nanmedian(d[max(0, y - 2):y + 3]) if np.isfinite(d[max(0, y - 2):y + 3]).any()
+                                   else np.nan for y in span])
+                last, calm = -1, 0
+                for k, value in enumerate(smooth):
+                    if not np.isfinite(value):
+                        break                       # the witnesses' own joint: no judge here
+                    if abs(np.expm1(value - base)) > tol:
+                        last, calm = k, 0
+                    else:
+                        calm += 1
+                        if calm >= 5:
+                            break
+                if last < 0:
+                    continue
+                edge = span[:last + 1]
+                for y in edge:
+                    replace[(p, int(y))] = (witnesses, base, w_mean)
+                curled.append((int(p), int(edge.min()), int(edge.max())))
+
+    # ── rebuild the rows with a curled part ──
+    for y in sorted({y for _, y in replace}):
+        total_n = 0.0
+        acc = np.zeros(means.shape[1])
+        ok = True
+        for p in range(parts):
+            n = float(part_counts[p, y])
+            if n == 0:
+                continue
+            if (p, y) in replace:
+                _, base, w_mean = replace[(p, y)]
+                value = w_mean[y] * np.exp(base)
+            else:
+                value = part_means[p, y]
+            if not np.all(np.isfinite(value)):
+                ok = False
+                break
+            acc += n * value
+            total_n += n
+        if ok and total_n > 0:
+            means[y] = acc / total_n
+    return seam_rows, sorted(curled)
+
+
 def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_coverage=DEFAULT_MIN_COVERAGE,
                       saturation=None, max_saturated=DEFAULT_MAX_SATURATED,
-                      step_threshold=DEFAULT_STEP_THRESHOLD, progress_callback=None):
+                      step_threshold=DEFAULT_STEP_THRESHOLD, seam_parts=DEFAULT_SEAM_PARTS,
+                      progress_callback=None):
     """Fit the flat-field profile on a scan of a target that is uniform along the slit.
 
     Each slit row's response is the mean of its ROI pixels (along the scan). Rows the ROI does not
@@ -170,7 +397,14 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
             from what its neighbours predict by more than this fraction is treated as a joint
             (dirt, gap, shadow) and interpolated; a dark first or last row (the ROI reaching the
             target's edge) is dropped the same way and then held. ``None``: off. A lasting step between two
-            pieces (another height or tilt) is not a narrow outlier and is not found.
+            pieces (another height or tilt) is not a narrow outlier and is not found. The row is
+            judged on the whole ROI row and on each of ``seam_parts`` parts of it, the largest
+            departure counting: a joint across part of the row only is found as well. Each joint
+            is then grown over its soft shoulders, and where it crosses only some parts, the
+            curled piece edges beside it are measured from the other parts
+            (:func:`_joint_edges`, reported as ``curled``).
+        seam_parts: Parts across the scan direction judged on their own (see ``seam_threshold``);
+            ``1``: the whole row only.
         seam_window: Rows around a row used for that prediction (``seam_window // 2`` on each
             side); joints up to about a quarter of it are found. Keep it short where the
             response curves strongly along the slit. It is capped at a quarter of the measured
@@ -196,7 +430,8 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
         ``invalid_bands`` (bands without any positive response: profile 1 there);
         ``row_profile`` float64 ``(lines,)`` (broadband response, median 1, for a plot);
         ``saturated_fraction`` (``None`` without ``saturation``); ``seam_window`` (the window used,
-        after the cap).
+        after the cap); ``seam_parts`` (parts judged); ``curled`` (``[(part, first row, last
+        row), ...]``: curled piece edges measured from the other parts).
 
     Raises:
         ValueError: Wrong shapes, an empty ROI, a saturated target, so many rows looking like
@@ -217,6 +452,12 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
     box_mask = mask[r0:r1, c0:c1]
 
     means = np.full((lines, bands), np.nan, dtype=np.float64)
+    parts = max(1, int(seam_parts)) if seam_threshold is not None else 1
+    labels = _part_labels(box_mask, parts)
+    part_means = np.full((parts, lines, bands), np.nan, dtype=np.float64) if parts > 1 else None
+    part_counts = np.zeros((parts, lines), dtype=np.float64)
+    for p in range(parts if part_means is not None else 0):
+        part_counts[p, r0:r1] = (labels == p).sum(axis=1)
     saturated = total = 0
     progress_callback(0)
     for b in range(bands):
@@ -225,6 +466,9 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
         count = valid.sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
             means[r0:r1, b] = np.where(valid, box, 0.0).sum(axis=1) / count
+            for p in range(parts if part_means is not None else 0):
+                in_part = valid & (labels == p)
+                part_means[p, r0:r1, b] = np.where(in_part, box, 0.0).sum(axis=1) / in_part.sum(axis=1)
         if saturation is not None:
             saturated += int(np.count_nonzero(valid & (box >= saturation)))
             total += int(valid.sum())
@@ -246,12 +490,24 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
     if seam_threshold is not None:
         relative = broadband(means)
         measured = np.where(np.isfinite(relative))[0]
+        # the whole row and each part of it: a joint across one column of pieces only
+        series = [relative]
+        if part_means is not None:
+            for p in range(parts):
+                part_means[p][~(part_means[p] > 0)] = np.nan
+                series.append(broadband(part_means[p]))
         # drop the worst row, judge again from the rows left: a joint's neighbours are then
         # compared with clean rows, not with the joint
         limit = max(1, measured.size // 4)
         while measured.size >= 3:
-            predicted = _neighbour_prediction(measured, relative[measured], half)
-            deviation = np.abs(relative[measured] / predicted - 1.0)
+            deviation = np.zeros(measured.size)
+            for values in series:
+                ok = np.isfinite(values[measured])
+                if ok.sum() < 3:
+                    continue
+                rows_ok = measured[ok]
+                predicted = _neighbour_prediction(rows_ok, values[rows_ok], half)
+                deviation[ok] = np.maximum(deviation[ok], np.abs(values[rows_ok] / predicted - 1.0))
             worst = int(np.argmax(deviation))
             if deviation[worst] <= float(seam_threshold):
                 break
@@ -263,6 +519,9 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
             measured = np.delete(measured, worst)
         seam_rows.sort()
         means[seam_rows] = np.nan
+    curled = []
+    if seam_rows and part_means is not None:
+        seam_rows, curled = _joint_edges(means, part_means, part_counts, seam_rows, float(seam_threshold))
 
     steps = []
     if step_threshold is not None:
@@ -299,7 +558,8 @@ def compute_flatfield(cube, mask, *, seam_threshold=None, seam_window=31, min_co
             "measured_rows": measured_rows, "span": (first, last),
             "coverage": coverage, "seam_rows": seam_rows, "steps": steps, "extrapolated_rows": int(first + lines - 1 - last),
             "invalid_bands": invalid_bands, "row_profile": row_profile,
-            "saturated_fraction": saturated_fraction, "seam_window": window}
+            "saturated_fraction": saturated_fraction, "seam_window": window, "seam_parts": parts,
+            "curled": curled}
 
 
 def _gaps(known):

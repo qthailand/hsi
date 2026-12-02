@@ -722,6 +722,9 @@ class CleanupResult:
     spectral_threshold_deg: Optional[float] = None
     #: Slit rows dropped as a separate band (holder, bevel, label row) by the row segmentation.
     rows_left_out: Tuple[int, ...] = ()
+    #: Pixels of the other brightness population the drawn ROI also caught (the mount or floor
+    #: around the target), removed by :func:`_select_target`.
+    background_removed_px: int = 0
 
     @property
     def final_px(self) -> int:
@@ -737,6 +740,82 @@ MIN_SPECTRAL_ROW_PX = 20
 #: Interior bands of at most this many rows whose two sides continue each other are a defect
 #: line of the slit (dust, a scratch): kept, they need their own factors.
 _THIN_BAND_ROWS = 5
+#: Two brightness populations in one slit row of the ROI whose medians differ by at least this
+#: ratio are two materials (the target and the mount or floor the drawn ROI also caught), not a
+#: gradient: the steepest falloff changes the brightness along a row by far less.
+BIMODAL_RATIO = 1.5
+#: Largest change of the target level from one slit row to the next that :func:`_select_target`
+#: follows (log): the steepest realistic falloff along the slit, about 2 % per row.
+_TARGET_STEP_LOG = float(np.log(1.02))
+
+
+def _select_target(m: np.ndarray, b: np.ndarray, drawn: np.ndarray) -> Tuple[np.ndarray, int]:
+    """``m`` without the pixels of another material the drawn ROI caught around the target.
+
+    The row gate compares each pixel with its row's median, so where the mount or the floor fills
+    more than half of a row its median is the floor and the target is what goes. Here, rows whose
+    ROI pixels fall into two brightness populations (Otsu on log brightness, medians at least
+    :data:`BIMODAL_RATIO` apart, each at least 5 % of the row) tell the two materials apart. The
+    ROI is drawn around the target, so the target is the population at the drawn ROI's centre: in
+    the two-population row nearest the centre's row, the population of the pixels nearest the
+    centre's column (this also holds for a dark target on a bright floor). From that row the
+    target and the other level are followed row by row along the slit in both directions: a pixel
+    stays when its log brightness is nearer the target level than the other level, and each row's
+    kept / removed pixels update the two levels (a slow falloff is followed; rows with floor only,
+    or a dark ring, go). A ROI with no two-population row is returned unchanged. A target as
+    bright as its floor cannot be told from it here (the spectral gate may still).
+
+    Returns:
+        ``(mask, pixels removed)``.
+    """
+    rows = np.where(m.any(axis=1))[0]
+    split = {}                                   # row -> (log threshold, log low median, log high median)
+    log_ratio = float(np.log(BIMODAL_RATIO))
+    for y in rows:
+        v = b[y, m[y]]
+        v = v[v > 0]
+        if v.size < 8:
+            continue
+        lv = np.log(v.astype(np.float64))
+        t = _otsu(lv)
+        hi = lv > t
+        need = max(3, int(0.05 * lv.size))
+        if hi.sum() < need or (~hi).sum() < need:
+            continue
+        mh, ml = float(np.median(lv[hi])), float(np.median(lv[~hi]))
+        if mh - ml >= log_ratio:
+            split[int(y)] = (float(t), ml, mh)
+    if not split:
+        return m, 0
+    ys, xs = np.nonzero(drawn)
+    cy, cx = float(ys.mean()), float(xs.mean())
+    anchor = min(split, key=lambda y: (abs(y - cy), y))
+    t, ml, mh = split[anchor]
+    cols = np.nonzero(m[anchor] & (b[anchor] > 0))[0]
+    nearest = cols[np.argsort(np.abs(cols - cx), kind="stable")[:5]]
+    keep_hi = bool(np.median(np.log(b[anchor, nearest].astype(np.float64))) > t)
+    start = [mh, ml] if keep_hi else [ml, mh]            # [target level, other level], log
+    out = m.copy()
+    removed = 0
+    i0 = int(np.searchsorted(rows, anchor))
+    for order in (rows[i0:], rows[:i0][::-1]):           # the anchor row, then down; then up
+        level = list(start)
+        for y in order:
+            cols = np.nonzero(m[y])[0]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lv = np.log(b[y, cols].astype(np.float64))
+            lv = np.where(np.isfinite(lv), lv, -np.inf)
+            keep = np.abs(lv - level[0]) <= np.abs(lv - level[1])
+            if keep.any():
+                # at most the steepest falloff per row: the graded rim of a disc must not walk the
+                # target level down to the floor's
+                change = float(np.median(lv[keep])) - level[0]
+                level[0] += float(np.clip(change, -_TARGET_STEP_LOG, _TARGET_STEP_LOG))
+            if (~keep).any() and np.isfinite(lv[~keep]).any():
+                level[1] = float(np.median(lv[~keep][np.isfinite(lv[~keep])]))
+            out[y, cols[~keep]] = False
+            removed += int(np.count_nonzero(~keep))
+    return out, removed
 
 
 def _band_rows(rows: np.ndarray, levels: np.ndarray, counts: np.ndarray, spectra: Optional[np.ndarray] = None,
@@ -866,6 +945,9 @@ def clean_mask(mask, brightness, saturated=None, *, inset_px: int = DEFAULT_INSE
     1. saturated and non-finite pixels out (the factor fit itself only drops NaN);
     2. inset: erosion by a disk of ``inset_px``. The image border does not count as an edge: a
        panel longer than the slit reaches the first/last slit row, and those rows are panel;
+    2b. target (:func:`_select_target`, with the row gate on): where the drawn ROI caught the mount
+       or floor around the target as well, that other brightness population goes - before the
+       spectral and row gates, which take each row's majority for the target;
     3. spectral gate (with ``index`` or ``cube`` + ``wavelengths``, unless ``spectral`` is off):
        :func:`spectral_outliers` - other material inside the ROI (a label, tape, the holder edge)
        that is as bright as the target, so no brightness rule can see it;
@@ -904,6 +986,9 @@ def clean_mask(mask, brightness, saturated=None, *, inset_px: int = DEFAULT_INSE
     if inset_px > 0 and before:
         m = ndi.binary_erosion(m, structure=_disk(inset_px), border_value=1)
     inset_removed = before - int(m.sum())
+    background_removed = 0
+    if row_tolerance is not None and m.any():
+        m, background_removed = _select_target(m, b, drawn)
     spectral_removed, spectral_limit = 0, None
     if spectral and m.any() and (index is not None or (cube is not None and wavelengths is not None)):
         outliers, spectral_limit = spectral_outliers(m, index=index, cube=cube, wavelengths=wavelengths,
@@ -939,7 +1024,7 @@ def clean_mask(mask, brightness, saturated=None, *, inset_px: int = DEFAULT_INSE
             m[y] = False
             left_out.append(y)
     return CleanupResult(m, int(drawn.sum()), sat_px, inset_removed, gate_removed, spectral_removed,
-                         spectral_limit, tuple(sorted(left_out)))
+                         spectral_limit, tuple(sorted(left_out)), background_removed)
 
 
 # ── quality checks ─────────────────────────────────────────────────────────
@@ -996,6 +1081,7 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
     numbers = {"drawn_px": cleanup.drawn_px, "saturated_px": cleanup.saturated_px,
                "inset_removed_px": cleanup.inset_removed_px, "gate_removed_px": cleanup.gate_removed_px,
                "spectral_removed_px": cleanup.spectral_removed_px,
+               "background_removed_px": cleanup.background_removed_px,
                "spectral_threshold_deg": cleanup.spectral_threshold_deg,
                "final_px": cleanup.final_px, "lines": h, "saturation_source": saturation_source}
     if cleanup.drawn_px == 0:
@@ -1013,6 +1099,9 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
         items.append(QcItem("warn", f"{len(rows_out)} slit rows ({rows_out[0]}-{rows_out[-1]}) left out as a "
                                     "separate band (holder, bevel or label rows): they get the factors of the "
                                     "nearest ROI row"))
+    if cleanup.background_removed_px:
+        items.append(QcItem("ok", f"{cleanup.background_removed_px} px of the mount or floor around the "
+                                  "target left out"))
     gated = (cleanup.gate_removed_px + cleanup.spectral_removed_px) / max(cleanup.drawn_px, 1)
     numbers["gated_fraction"] = round(float(gated), 4)
     if gated > 0.15:
