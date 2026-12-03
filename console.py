@@ -154,11 +154,10 @@ def main():
         dark_lib = DarkFrameLibrary(
             folder=str(profile.dark_folder),
             n_frames=config.dark_frame_n_frames,
-            fallback_folder=config.dark_frame_folder,
             camera_model=profile.model,
             camera_serial=profile.serial,
         )
-        print(f"[STEP 6a] OK — folder={dark_lib.folder} (fallback {dark_lib.fallback_folder})")
+        print(f"[STEP 6a] OK — folder={dark_lib.folder}")
         print(f"  is_collecting={dark_lib.is_collecting}")
 
         result = dark_lib.load(

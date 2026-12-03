@@ -1,4 +1,4 @@
-"""Settings for stored Smile models, owned by the smile module."""
+"""Settings of the smile module (none at present)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,13 +6,9 @@ from dataclasses import dataclass
 
 @dataclass
 class SmileConfig:
-    """Where Smile models (``smile_model_bin<N>.npz``) are stored.
+    """Settings of the smile module.
 
-    Attributes:
-        smile_map_folder: Older folder of Smile model files (the application appends the
-            camera backend name). New models go to the open camera's profile
-            (``camera_profiles/<backend>/<model>_<serial>/smile``, see
-            :class:`modules.contracts.CameraProfile`); this folder is only read as a fallback.
+    Smile models (``smile_model_bin<N>.npz``) are stored in (and read from) the open camera's
+    profile only, ``camera_profiles/<backend>/<model>_<serial>/smile`` (see
+    :class:`modules.contracts.CameraProfile`), so there is no folder to configure.
     """
-
-    smile_map_folder: str = "smile_maps"

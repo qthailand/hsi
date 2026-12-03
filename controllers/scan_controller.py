@@ -45,7 +45,7 @@ from modules.acquisition import ScanSession, build_raw_metadata
 from modules.dark import DarkFrameLibrary, select_dark, valid_temperature
 from modules.stage import StageThread
 
-from config import AppConfig, calibration_store
+from config import PROJECT_ROOT, AppConfig, calibration_store
 from modules.contracts import CameraProfile, CameraSetting, sdk_pixel_pitch_um
 from modules.spectral_processing.wavelength import spectrum_from_corrected_row
 from modules.cube_io import create_pushbroom_cube_from_corrected
@@ -160,6 +160,7 @@ class ScanController:
         #    known after open); the engine and the calibration windows read it from the config ──
         self.camera_profile = self._open_camera_profile()
         self.config.camera_profile = self.camera_profile
+        self._migrate_camera_profile()
         self.dark_lib = self._open_dark_library()
         self.dark_reference: dict | None = None
         self._dark_path: str | None = None      # file of the active dark (to notice a nearer one)
@@ -359,8 +360,10 @@ class ScanController:
             raise RuntimeError("Stop scan/dark capture before calibration")
         model = SmileCorrector(**params).fit(frame)
         setting = self.camera_setting()
-        path = calibration_store(self.config).smile_path(setting)
+        store = calibration_store(self.config)
+        path = store.smile_path(setting)
         path.parent.mkdir(parents=True, exist_ok=True)
+        store.backup(path)                      # the model it replaces goes to history/
         model.save(str(path), setting.to_dict())
         self.load_smile_model(str(path))
         return True
@@ -659,20 +662,30 @@ class ScanController:
             logger.warning("Pixel pitch of %s: %s", profile.root, warning)
         return profile
 
-    def _open_dark_library(self) -> DarkFrameLibrary:
-        """Dark library in the camera profile's ``dark`` folder.
+    def _migrate_camera_profile(self) -> None:
+        """Move this camera's files of the older folders into its profile and move what the
+        profile no longer uses to ``history/`` (:mod:`modules.profile_migration`; nothing to do
+        once done). Every calibration is then read from the profile only."""
+        try:
+            from modules.profile_migration import migrate_camera
+            store = getattr(self.config, "_config_store", None)
+            root = store.root if store is not None else PROJECT_ROOT
+            moves = migrate_camera(root, self.camera_profile, store)
+            if moves:
+                logger.info("Camera profile %s: %d older or unused calibration file(s) moved:\n  %s",
+                            self.camera_profile.root, len(moves), "\n  ".join(str(m) for m in moves))
+        except Exception:                       # never stop the camera from opening
+            logger.exception("Moving older calibration files into %s failed", self.camera_profile.root)
 
-        Darks of the older per-backend folder (``dark_frame_folder``) stay readable as a fallback;
-        the shape check in ``select_dark`` still refuses another sensor's size.
-        """
+    def _open_dark_library(self) -> DarkFrameLibrary:
+        """Dark library in the camera profile's ``dark`` folder (no other folder is read)."""
         profile = self.camera_profile
         return DarkFrameLibrary(folder=str(profile.dark_folder), n_frames=self.config.dark_frame_n_frames,
-                                fallback_folder=self.config.dark_frame_folder,
                                 camera_model=profile.model, camera_serial=profile.serial)
 
     def _dark_file_label(self, path: str) -> str:
-        """``dark reference`` header value: ``<camera>/dark/<file>`` for the profile's darks,
-        ``<legacy folder>/<backend>/<file>`` for an older dark of unknown camera."""
+        """``dark reference`` header value: ``<camera>/dark/<file>`` (the profile's darks; any
+        other path is named relative to its third parent folder)."""
         path = os.path.abspath(path)
         profile_root = os.path.abspath(str(self.camera_profile.root))
         inside = os.path.normcase(path).startswith(os.path.normcase(profile_root) + os.sep)
@@ -1060,35 +1073,6 @@ class ScanController:
                 now_t = valid_temperature(getattr(self, "_last_temp", None))
                 if dark_t is not None and now_t is not None and abs(now_t - dark_t) > DARK_TEMPERATURE_WARN_C:
                     warnings.append(f"Dark captured at {dark_t:.1f} C, sensor now {now_t:.1f} C")
-                dark_path = getattr(self, "_dark_path", None)
-                camera_dir = getattr(dark_lib, "folder", None)
-                if (dark_path and camera_dir and os.path.normcase(os.path.dirname(dark_path))
-                        != os.path.normcase(camera_dir)):
-                    warnings.append("Dark reference is an older file of unknown camera, "
-                                    "not one captured with this camera")
-        warnings.extend(self._legacy_calibration_warnings())
-        return warnings
-
-    def _legacy_calibration_warnings(self) -> list:
-        """Smile / wavelength / FWHM files in use that come from the older per-backend folders
-        (unknown camera) instead of this camera's profile."""
-        store = getattr(self, "_wavelength_store", None)
-        if store is None:
-            return []
-        try:
-            setting = self.camera_setting()
-            info = self.preview_thread.correction_info()
-        except Exception:
-            return []
-        in_use = (("Smile model", bool(info.get("smile_corrected")), store.find_smile),
-                  ("Wavelength calibration", info.get("wavelength_source") == "stored", store.find_wavelength),
-                  ("FWHM", str(getattr(self.config, "resolution_source", "")) == "fwhm", store.find_resolution))
-        warnings = []
-        for label, used, find in in_use:
-            path = find(setting) if used else None
-            if path is not None and store.is_fallback(path):
-                warnings.append(f"{label} {path.name} is an older file of unknown camera "
-                                f"(not in this camera's profile)")
         return warnings
 
     # ══════════════════════════════════════════════════════════════

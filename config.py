@@ -24,10 +24,12 @@ class AppConfig(CameraConfig, StageConfig, ProcessingConfig, DarkConfig, SmileCo
     (:class:`CameraConfig`, :class:`StageConfig`, :class:`ProcessingConfig`,
     :class:`DarkConfig`, :class:`SmileConfig`); this class only composes them and fixes
     the default folders relative to the project.
+
+    Every calibration (dark, smile, wavelength, FWHM, radiometric, flat-field, saturation,
+    reference ROI) is stored in and read from the open camera's profile under
+    ``camera_profile_folder`` only (:class:`modules.contracts.CameraProfile`).
     """
 
-    dark_frame_folder: str = os.path.join(PROJECT_ROOT, "dark_frames")
-    smile_map_folder: str = os.path.join(PROJECT_ROOT, "smile_maps")
     camera_profile_folder: str = os.path.join(PROJECT_ROOT, "camera_profiles")
 
 
@@ -57,8 +59,7 @@ def default_settings() -> dict:
     shipped ``config/*.json`` have them) and tuples as JSON lists.
     """
     data = {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(AppConfig()).items()}
-    data.update(dark_frame_folder="dark_frames", smile_map_folder="smile_maps",
-                camera_profile_folder="camera_profiles")
+    data.update(camera_profile_folder="camera_profiles")
     return data
 
 
@@ -110,9 +111,7 @@ def load_app_config(path: str | None = None) -> AppConfig:
         fwhm_step_factor=float(data.get("fwhm_step_factor", 1.0)),
         raw_inverted=bool(data.get("raw_inverted", True)),
         preprocessing_backend=str(data.get("preprocessing_backend", "auto")).lower(),
-        dark_frame_folder=str(data.get("dark_frame_folder", "dark_frames")),
         dark_frame_n_frames=int(data.get("dark_frame_n_frames", 50)),
-        smile_map_folder=str(data.get("smile_map_folder", os.path.join(PROJECT_ROOT, "smile_maps"))),
         camera_profile_folder=str(data.get("camera_profile_folder", "camera_profiles")),
         rgb_target_wavelengths=tuple(float(v) for v in data.get("rgb_target_wavelengths", [645.0, 555.0, 465.0])),
         profile_timing=bool(data.get("profile_timing", True)),
@@ -120,13 +119,6 @@ def load_app_config(path: str | None = None) -> AppConfig:
         wavelength_range_nm=parse_wavelength_ranges(data.get("wavelength_range_nm")),
     )
 
-    for name in ('dark_frame_folder', 'smile_map_folder'):
-        value = Path(getattr(config, name))
-        if not value.is_absolute():
-            value = store.root / value
-        # Older layout, one folder per backend: still read as a fallback. New darks and smile
-        # models go to the open camera's profile (camera_profile_folder, see CameraProfile).
-        setattr(config, name, str(value / config.camera_backend))
     profiles = Path(config.camera_profile_folder)
     config.camera_profile_folder = str(profiles if profiles.is_absolute() else store.root / profiles)
     if config.resolution_source not in ("config", "fwhm"):
@@ -151,27 +143,40 @@ def load_app_config(path: str | None = None) -> AppConfig:
     return config
 
 
-def legacy_wavelength_folder(config) -> Path:
-    """Per-backend wavelength/FWHM folder of the older layout (read only as a fallback)."""
-    store = getattr(config, "_config_store", None)
-    if store is not None:
-        return Path(store.wavelength_folder(config.camera_backend))
-    return Path(PROJECT_ROOT) / "calibration" / "wavelength" / str(config.camera_backend).lower()
+#: Message of the calibration store while no camera (hence no camera profile) is open.
+NO_CAMERA_PROFILE = "No camera is open: calibrations are stored in the open camera's profile (camera_profiles)"
 
 
-def calibration_store(config):
-    """The ``CalibrationStore`` of the open camera's profile, falling back to the older folders.
+class CameraCalibrationStore:
+    """The ``CalibrationStore`` of whichever camera is open now (``config.camera_profile``).
 
-    Smile, Wavelength and FWHM save into ``config.camera_profile`` (set by the scan controller
-    once the camera is open) and also read the per-backend folders of the older layout when the
-    profile has no file for a bin. Without a profile (no camera opened yet) it is the older
-    layout only.
+    Smile, Wavelength and FWHM are saved to and read from that camera's profile only
+    (``camera_profiles/<backend>/<model>_<serial>/wavelength`` and ``.../smile``). The profile is
+    looked up on every call, so a window opened before the camera still uses the right folders.
+    While no camera is open, ``find_*``/``load_*`` find nothing and every other call raises
+    ``RuntimeError`` (nothing is ever written outside ``camera_profiles``).
     """
-    from modules.contracts import CalibrationStore
-    legacy_wavelength = legacy_wavelength_folder(config)
-    profile = getattr(config, "camera_profile", None)
-    if profile is None:
-        return CalibrationStore(legacy_wavelength, config.smile_map_folder)
-    return CalibrationStore(profile.wavelength_folder, profile.smile_folder,
-                            fallback_wavelength_folder=legacy_wavelength,
-                            fallback_smile_folder=config.smile_map_folder)
+
+    def __init__(self, config):
+        self._config = config
+
+    def current(self):
+        """The open camera's ``CalibrationStore``, or ``None`` while no camera is open."""
+        from modules.contracts import CalibrationStore
+        profile = getattr(self._config, "camera_profile", None)
+        return None if profile is None else CalibrationStore(profile.wavelength_folder, profile.smile_folder)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        store = self.current()
+        if store is None:
+            if name.startswith(("find_", "load_")):
+                return lambda *args, **kwargs: None
+            raise RuntimeError(NO_CAMERA_PROFILE)
+        return getattr(store, name)
+
+
+def calibration_store(config) -> CameraCalibrationStore:
+    """The calibration store of the open camera's profile (see :class:`CameraCalibrationStore`)."""
+    return CameraCalibrationStore(config)

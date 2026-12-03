@@ -16,10 +16,8 @@ asking the user:
 
 The host chooses one folder pair per physical camera (its camera profile,
 :class:`~modules.contracts.CameraProfile`: ``.../wavelength`` and ``.../smile``); files inside
-are keyed by hardware bin. Optional fallback folders (the older per-backend folders) are only
-read, when the camera's own folder has no file for that bin; everything is saved to the
-camera's folders. Before a file is replaced, the old one is copied to
-``<folder>/history/<name>.<timestamp><ext>``.
+are keyed by hardware bin, and no other folder is read. Before a file is replaced, the old one
+is copied to ``<folder>/history/<name>.<timestamp><ext>``.
 
 Data conventions:
     ``frame_shape`` is ``(slit rows, spectral columns)`` of the oriented sensor frame at the
@@ -169,27 +167,14 @@ class CalibrationStore:
         wavelength_folder: Folder for ``wavelength_bin<N>.json`` and ``resolution_bin<N>.json``
             (one camera).
         smile_folder: Folder for ``smile_model_bin<N>.npz`` (one camera).
-        fallback_wavelength_folder: Read-only folder searched when ``wavelength_folder`` has no
-            file for the bin (older per-backend layout), or ``None``.
-        fallback_smile_folder: Same for ``smile_folder``.
 
     The ``*_path`` methods give where a calibration is saved; the ``find_*`` methods and the
-    loaders use that file, or else the fallback folder's (see :meth:`is_fallback`).
+    loaders read that same file (no other folder is searched).
     """
 
-    def __init__(self, wavelength_folder, smile_folder, fallback_wavelength_folder=None,
-                 fallback_smile_folder=None):
+    def __init__(self, wavelength_folder, smile_folder):
         self.wavelength_folder = Path(wavelength_folder)
         self.smile_folder = Path(smile_folder)
-        self.fallback_wavelength_folder = self._other(fallback_wavelength_folder, self.wavelength_folder)
-        self.fallback_smile_folder = self._other(fallback_smile_folder, self.smile_folder)
-
-    @staticmethod
-    def _other(folder, own: Path) -> Optional[Path]:
-        if folder is None:
-            return None
-        folder = Path(folder)
-        return None if folder.resolve() == own.resolve() else folder
 
     # ── paths ──────────────────────────────────────────────
     def wavelength_path(self, setting: CameraSetting) -> Path:
@@ -205,30 +190,20 @@ class CalibrationStore:
         return self.wavelength_folder / f"resolution_bin{int(setting.camera_bin)}.json"
 
     @staticmethod
-    def _existing(path: Path, fallback: Optional[Path]) -> Optional[Path]:
-        if path.exists():
-            return path
-        if fallback is not None and (fallback / path.name).exists():
-            return fallback / path.name
-        return None
+    def _existing(path: Path) -> Optional[Path]:
+        return path if path.exists() else None
 
     def find_wavelength(self, setting: CameraSetting) -> Optional[Path]:
-        """Stored wavelength profile for ``setting``'s bin (own folder first), or ``None``."""
-        return self._existing(self.wavelength_path(setting), self.fallback_wavelength_folder)
+        """Stored wavelength profile for ``setting``'s bin, or ``None``."""
+        return self._existing(self.wavelength_path(setting))
 
     def find_smile(self, setting: CameraSetting) -> Optional[Path]:
-        """Stored smile model for ``setting``'s bin (own folder first), or ``None``."""
-        return self._existing(self.smile_path(setting), self.fallback_smile_folder)
+        """Stored smile model for ``setting``'s bin, or ``None``."""
+        return self._existing(self.smile_path(setting))
 
     def find_resolution(self, setting: CameraSetting) -> Optional[Path]:
-        """Stored FWHM measurement for ``setting``'s bin (own folder first), or ``None``."""
-        return self._existing(self.resolution_path(setting), self.fallback_wavelength_folder)
-
-    def is_fallback(self, path) -> bool:
-        """True when ``path`` lies in a fallback folder (an older file of unknown camera)."""
-        parent = Path(path).parent.resolve()
-        return any(folder is not None and parent == folder.resolve()
-                   for folder in (self.fallback_wavelength_folder, self.fallback_smile_folder))
+        """Stored FWHM measurement for ``setting``'s bin, or ``None``."""
+        return self._existing(self.resolution_path(setting))
 
     @staticmethod
     def backup(path) -> Optional[Path]:

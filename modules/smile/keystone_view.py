@@ -1308,7 +1308,7 @@ class KeystonePage(DashboardMixin, QWidget):
         setting = self._lookup_setting()
         if self._store is None or setting is None:
             return
-        info = dict(path=None, corrector=None, problems=[], setting=setting, fallback=False)
+        info = dict(path=None, corrector=None, problems=[], setting=setting)
         self.stored = info
         try:
             path = self._store.find_smile(setting)
@@ -1318,10 +1318,6 @@ class KeystonePage(DashboardMixin, QWidget):
         if path is None:
             return
         info["path"] = str(path)
-        try:
-            info["fallback"] = bool(self._store.is_fallback(path))
-        except Exception:  # noqa: BLE001
-            pass
         try:
             corrector = self._load_stored(path)
         except Exception as exc:  # noqa: BLE001
@@ -1715,8 +1711,6 @@ class KeystonePage(DashboardMixin, QWidget):
             text = " · ".join(parts) + f"<br><span style='color:{_c('muted')}'>{html.escape(name)}"
             if cal is not None and cal.map_y is not None:
                 text += f" (has a keystone of {html.escape(_short_date(cal.created))}: it is re-fitted)"
-            if self.stored.get("fallback"):
-                text += " - older file of unknown camera"
             text += "</span>"
             return _GOOD, text, th_stored
         if mode == "session":

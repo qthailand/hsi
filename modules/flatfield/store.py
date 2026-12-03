@@ -13,6 +13,12 @@ Layout of a store folder (in the application: the camera profile's ``flatfield/`
                                        combining works on; older profiles: rebuilt from seam_rows)
             roi_mask.npy               bool (lines, samples) ROI of the flat-field scan (not for a
                                        combined profile)
+        history/flat_.../            profiles a newer one of the same setting replaced
+
+The folder holds only profiles in use: saving a profile moves every older one whose setting it
+fits (:func:`flatfield_mismatch` empty, so :meth:`FlatFieldStore.find` would never pick it again)
+to ``history/``. :meth:`FlatFieldStore.load` also finds profiles there, so the scans a combined
+profile lists (``info.combined_from``) can still be combined again.
 
 A combined profile (:meth:`FlatFieldStore.save_combined`, :func:`~modules.flatfield.core.combine_flatfields`)
 lists its scans in ``info.combined_from``; the scans stay in the store, so the next scan can be
@@ -59,7 +65,7 @@ from .core import DEFAULT_COMBINE_PAD, _gaps, check_profile, combine_flatfields,
 logger = logging.getLogger(__name__)
 
 __all__ = ["FlatFieldProfile", "FlatFieldStore", "FlatFieldMatch", "flatfield_mismatch", "next_scan_text",
-           "plan_for_result", "FLATFIELD_FORMAT_VERSION"]
+           "plan_for_result", "FLATFIELD_FORMAT_VERSION", "HISTORY_FOLDER"]
 
 #: ``format_version`` of ``flatfield.json``.
 FLATFIELD_FORMAT_VERSION = 1
@@ -67,6 +73,8 @@ FLATFIELD_FORMAT_VERSION = 1
 IGNORED_KEY_FIELDS = ("exposure_ms", "stage_type", "full_scale", "dark_reference")
 
 _PROFILE_ID = re.compile(r"^flat_\d{8}_\d{6}(?:_\d+)?$")
+#: Sub-folder keeping the profiles a newer one replaced.
+HISTORY_FOLDER = "history"
 _INFO_FILE = "flatfield.json"
 _PROFILE_FILE = "profile.npy"
 _MEASURED_FILE = "profile.measured.npy"
@@ -170,6 +178,16 @@ class FlatFieldProfile:
     info: dict = field(default_factory=dict)
 
     @property
+    def files(self) -> Path:
+        """Folder holding the files now: ``folder``, or ``history/<id>`` beside it once a newer
+        one moved it there (an object read earlier stays usable)."""
+        if not self.folder.is_dir():
+            moved = self.folder.parent / HISTORY_FOLDER / self.folder.name
+            if moved.is_dir():
+                return moved
+        return self.folder
+
+    @property
     def created(self) -> datetime.datetime:
         """``created_at`` as an aware datetime."""
         return _aware(self.created_at)
@@ -180,7 +198,7 @@ class FlatFieldProfile:
         Raises:
             ValueError: The stored file does not fit the key any more, or is not a valid profile.
         """
-        values, wavelengths = load_factor_profile(self.folder / _PROFILE_FILE)
+        values, wavelengths = load_factor_profile(self.files / _PROFILE_FILE)
         values = check_profile(values, self.key.lines, len(self.key.wavelengths))
         if wavelengths is not None and not np.allclose(wavelengths, self.key.wavelengths, rtol=0, atol=0.01):
             raise ValueError(f"{self.id}: stored wavelengths do not match its key")
@@ -196,7 +214,7 @@ class FlatFieldProfile:
         Raises:
             ValueError: The stored file does not fit the key, or is not positive where finite.
         """
-        path = self.folder / _MEASURED_FILE
+        path = self.files / _MEASURED_FILE
         if path.is_file():
             values = np.load(path).astype(np.float32)
             expected = (self.key.lines, len(self.key.wavelengths))
@@ -210,7 +228,7 @@ class FlatFieldProfile:
         unknown = (rows < self.span[0]) | (rows > self.span[1])
         unknown[[int(r) for r in (self.info.get("seam_rows") or []) if 0 <= int(r) < values.shape[0]]] = True
         # rows the ROI left out (a joint drawn around) were filled too: not measured either
-        if (self.folder / _MASK_FILE).is_file():
+        if (self.files / _MASK_FILE).is_file():
             try:
                 roi_rows = self.roi_mask().any(axis=1)
             except (OSError, ValueError):
@@ -231,7 +249,7 @@ class FlatFieldProfile:
         Raises:
             OSError: None was stored (a combined profile).
         """
-        return np.load(self.folder / _MASK_FILE).astype(bool)
+        return np.load(self.files / _MASK_FILE).astype(bool)
 
     @classmethod
     def _read(cls, folder: Path) -> "FlatFieldProfile":
@@ -379,7 +397,7 @@ class FlatFieldStore:
             for n in range(1, 1000):
                 profile_id = base if n == 1 else f"{base}_{n}"
                 target = self.folder / profile_id
-                if target.exists():
+                if target.exists() or (self.folder / HISTORY_FOLDER / profile_id).exists():   # ids never reused
                     continue
                 record["id"] = profile_id
                 (staging / _INFO_FILE).write_text(json.dumps(record, indent=2, ensure_ascii=False),
@@ -396,7 +414,50 @@ class FlatFieldStore:
             shutil.rmtree(staging, ignore_errors=True)
             raise
         logger.info("Flat-field profile %s stored for %s", profile_id, key.label())
-        return self.load(profile_id)
+        saved = self.load(profile_id)
+        self.archive_replaced(saved)
+        return saved
+
+    @property
+    def history_folder(self) -> Path:
+        """``history/``: profiles a newer one of the same setting replaced."""
+        return self.folder / HISTORY_FOLDER
+
+    def archive_replaced(self, newest: Optional[FlatFieldProfile] = None, dry_run: bool = False) -> List[str]:
+        """Move to ``history/`` every profile that a newer one of a fitting setting replaces.
+
+        Args:
+            newest: Only archive the profiles ``newest`` replaces; ``None``: check every profile
+                against all newer ones (used to tidy an existing folder).
+
+            dry_run: Only return the ids that would be moved.
+
+        Returns:
+            The ids moved.
+        """
+        profiles = self.profiles()                      # newest first
+        moved = []
+        for i, old in enumerate(profiles):
+            newer = [newest] if newest is not None else profiles[:i]
+            if any(n.id != old.id and (_aware(n.created_at), n.id) > (_aware(old.created_at), old.id)
+                   and not flatfield_mismatch(n.key, old.key) for n in newer):
+                target = self.history_folder / old.id
+                if target.exists():
+                    logger.warning("Flat-field profile %s not archived: %s exists", old.id, target)
+                    continue
+                if dry_run:
+                    moved.append(old.id)
+                    continue
+                try:
+                    self.history_folder.mkdir(parents=True, exist_ok=True)
+                    (self.folder / old.id).rename(target)
+                except OSError as exc:
+                    logger.warning("Flat-field profile %s not archived: %s", old.id, exc)
+                    continue
+                moved.append(old.id)
+        if moved and not dry_run:
+            logger.info("Flat-field profiles moved to %s: %s", self.history_folder, ", ".join(moved))
+        return moved
 
     def load(self, profile_id: str) -> FlatFieldProfile:
         """Read one profile.
@@ -407,8 +468,11 @@ class FlatFieldStore:
         """
         if not isinstance(profile_id, str) or not _PROFILE_ID.match(profile_id):
             raise ValueError(f"{profile_id!r} is not a flat-field profile id")
+        folder = self.folder / profile_id
+        if not folder.is_dir() and (self.history_folder / profile_id).is_dir():
+            folder = self.history_folder / profile_id       # replaced, still combinable
         try:
-            return FlatFieldProfile._read(self.folder / profile_id)
+            return FlatFieldProfile._read(folder)
         except OSError:
             raise
         except KeyError as exc:
@@ -416,11 +480,20 @@ class FlatFieldStore:
         except Exception as exc:
             raise ValueError(f"{profile_id}: {exc}") from None
 
+    def _fresh(self, profile: FlatFieldProfile) -> FlatFieldProfile:
+        """``profile`` read again, from wherever it is now (it may have moved to ``history/``)."""
+        if profile.folder.is_dir():
+            return profile
+        try:
+            return self.load(profile.id)
+        except (OSError, ValueError):
+            return profile
+
     def scans_of(self, profile: FlatFieldProfile) -> List[FlatFieldProfile]:
         """The single scans behind ``profile``: its ``combined_from`` (those still readable), or
         ``[profile]`` for a single scan. Oldest first."""
         if not profile.combined_from:
-            return [profile]
+            return [self._fresh(profile)]
         found = []
         for profile_id in profile.combined_from:
             try:
@@ -438,6 +511,7 @@ class FlatFieldStore:
         """
         if len(scans) < 2:
             raise ValueError("Combining needs two flat-field scans or more")
+        scans = [self._fresh(scan) for scan in scans]
         for scan in scans:
             if scan.combined_from:
                 raise ValueError(f"{scan.id} is itself combined: combine its scans instead")
@@ -487,6 +561,7 @@ class FlatFieldStore:
         if profile.combined_from:
             plan = profile.info.get("next_scan")
             return dict(plan) if isinstance(plan, dict) else None
+        profile = self._fresh(profile)
         try:
             known = np.isfinite(profile.measured()).any(axis=1)      # a row is measured when any band is
         except Exception as exc:
@@ -496,7 +571,8 @@ class FlatFieldStore:
         return plan_next_scan(known.astype(int), _joint_rows(joints, known.size), joints=joints)
 
     def profiles(self) -> List[FlatFieldProfile]:
-        """Every readable profile, newest first (unreadable folders are logged and skipped)."""
+        """Every readable profile of the folder (not ``history/``), newest first (unreadable
+        folders are logged and skipped)."""
         found = []
         if not self.folder.is_dir():
             return found

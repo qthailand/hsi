@@ -215,6 +215,8 @@ sets the application-wide Fusion style and a dark palette (`QApplication.setPale
   corrupt `active.json` is reported, never overwritten). Malformed ids in `active.json` are
   ignored (no path traversal); a reference with a malformed `reference.json` or unreadable
   factors is skipped and reported by `find` without affecting the others.
+  The folder keeps only the active references: `activate`/`deactivate` move every other one to
+  `history/` (`archive_inactive()`); `load(id)` also finds it there (cubes name their reference).
 
 ## API summary
 

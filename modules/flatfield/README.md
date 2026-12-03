@@ -70,7 +70,12 @@ scan just finished; the Flat-field status card reports and shows the profile of 
       profile.npy               (lines, bands) float32
       profile.wavelength.npy    (bands,) float64 band centres, nm
       roi_mask.npy              bool (lines, samples) ROI of the flat-field scan
+  <folder>/history/flat_.../    profiles a newer one of the same setting replaced
   ```
+
+* Saving a profile moves every older one whose setting it fits (`flatfield_mismatch` empty) to
+  `history/` (`archive_replaced()`), so the folder holds only profiles `find` can still pick;
+  `load(id)` also reads `history/`, so the scans of a combined profile can be combined again.
 
 * `flatfield.json` carries `format_version` (`FLATFIELD_FORMAT_VERSION`); other versions are
   refused with a clear message.

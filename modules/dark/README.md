@@ -11,8 +11,7 @@ Qt-free dark-frame handling for the camera backends:
   captured nearest the current temperature (60 °C is assumed when the camera reports none).
 * Dark current and hot pixels belong to one sensor, so the application keeps the darks in the
   open camera's profile, `camera_profiles/<backend>/<model>_<serial>/dark/`
-  (`modules.contracts.CameraProfile`); the older per-backend folder `dark_frames/<backend>/`
-  is read only as a fallback.
+  (`modules.contracts.CameraProfile`) and reads no other folder.
 
 ## Requirements
 
@@ -31,9 +30,8 @@ shapes must match.
 import numpy as np
 from modules.dark import DarkFrameLibrary, DarkProcessor
 
-# the application passes the camera profile's dark folder and the older backend folder:
+# the application passes the camera profile's dark folder:
 lib = DarkFrameLibrary("camera_profiles/poa/Apollo-M_MAX_CAMP7161/dark", n_frames=50,
-                       fallback_folder="dark_frames/poa",
                        camera_model="Apollo-M MAX", camera_serial="CAMP7161")
 lib.start_capture(bin=1, exposure=100.0, gain=5.0)
 # in the camera loop, with the shutter closed:
@@ -53,9 +51,9 @@ proc.set_dark_reference(ref["mean"], ref["hot_pixel_map"])
 * `hot_pixel_map`: same shape, non-zero = hot (`uint8`, 255 from the library). A hot pixel
   is detected with threshold `max(mean + 4 sigma, 99.9th percentile)` on the
   max-normalised mean frame (falling back to `mean + 3 sigma` / 99.5th percentile).
-* Folder: `folder` (in the application the camera profile's `dark/`). `fallback_folder` (the
-  older `dark_frames/<backend>/`) is searched only when `folder` has no file for the requested
-  `(bin, exposure, gain)`, and is never written or deleted.
+* Folder: `folder` (in the application the camera profile's `dark/`), the only one read. A
+  replaced file, and a file without a temperature once its `(bin, exposure, gain)` has one with
+  a temperature, move to `folder/history/`.
 * File `dark_b{bin}_e{exposure:.1f}_g{gain:.1f}_t{temperature:+d}.npz` (temperature
   = mean over the capture in °C, rounded to whole degrees; a recapture in the same degree
   replaces the file, and the replaced file is moved to `history/<stem>.<YYYYMMDD-HHMMSS>.npz`
@@ -82,7 +80,7 @@ proc.set_dark_reference(ref["mean"], ref["hot_pixel_map"])
 * `DarkProcessor`: `set_dark_reference(mean, hot_map)`, `set_dark_enabled(bool)` (flag
   only), `_apply_dark_subtract(frame)`, `_apply_hot_pixel(frame)`.
   `dark_reference` returns the current immutable `DarkReference` (dark mean and hot-pixel tables).
-* `DarkFrameLibrary(folder, n_frames=50, fallback_folder=None, camera_model=None, camera_serial=None)`:
+* `DarkFrameLibrary(folder, n_frames=50, camera_model=None, camera_serial=None)`:
   `start_capture`, `add_frame(frame, temperature)`, `cancel`, `progress`, `is_collecting`,
   `find`/`load(bin, exposure, gain, temperature)` (`load` adds `camera_model`, `camera_serial`,
   `captured_at` and the full `path`), `last_capture`, `reject_light_leak`, `exists`, `delete(..., temperature=None)` and `list_keys` (both

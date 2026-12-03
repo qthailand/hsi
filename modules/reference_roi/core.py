@@ -9,9 +9,12 @@ Data conventions:
       axis 0, scan frame on axis 1.
     * ``compatibility`` is a dict with the keys in ``COMPATIBILITY_KEYS`` describing
       the camera setup the ROI was drawn on.
-    * Files: ``<project>/calibration/reference_roi/<profile_id>.json`` (profile,
-      ``format_version`` 1) and ``active.json`` (``{'format_version': 1,
-      'active_profile': <filename or null>}``). Both are written atomically.
+    * Files, in the camera profile's ``reference_roi/`` folder
+      (``camera_profiles/<backend>/<model>_<serial>/reference_roi``):
+      ``<profile_id>.json`` (the active profile, ``format_version`` 1), ``active.json``
+      (``{'format_version': 1, 'active_profile': <filename or null>}``) and ``history/`` (profiles
+      replaced or deactivated). Both files are written atomically; the folder holds no profile
+      other than the active one.
 
 Threading:
     Pure functions and plain file I/O; no shared state. Store methods block on disk
@@ -34,7 +37,10 @@ from pathlib import Path
 import json
 import uuid
 import datetime
+import logging
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 COMPATIBILITY_KEYS = ('camera_backend', 'camera_id', 'camera_index', 'camera_bin', 'raw_inverted', 'spatial_height')
 
@@ -111,19 +117,23 @@ class ReferenceROIProfile:
         return cls(**{key: data[key] for key in cls.__dataclass_fields__}).validate()
 
 class ReferenceROIStore:
-    """Persists profiles under ``<project_root>/calibration/reference_roi`` with one active profile.
+    """Persists the active profile of one camera (its camera profile's ``reference_roi`` folder).
 
-    Profile files are never modified after being written; activating a profile only
-    atomically rewrites ``active.json``.
+    Profile files are never modified after being written; saving a new profile writes a new
+    file, atomically rewrites ``active.json`` and then moves the profile it replaced to
+    ``history/``, so the folder only ever holds the profile in use.
     """
 
-    def __init__(self, project_root):
+    HISTORY = 'history'
+
+    def __init__(self, folder):
         """Create the store.
 
         Args:
-            project_root: Project directory; the folder is created on first save.
+            folder: The store folder (the application passes ``CameraProfile.reference_roi_folder``);
+                created on first save.
         """
-        self.folder = Path(project_root) / 'calibration' / 'reference_roi'
+        self.folder = Path(folder)
         self.manifest = self.folder / 'active.json'
 
     @staticmethod
@@ -156,8 +166,45 @@ class ReferenceROIStore:
         if Path(selected).name != selected: raise ValueError('Invalid active ROI profile filename')
         return ReferenceROIProfile.from_dict(json.loads((self.folder / selected).read_text(encoding='utf-8')))
 
+    def _active_filename(self):
+        """File name ``active.json`` names, or ``None`` (missing, cleared or unreadable)."""
+        try:
+            selected = json.loads(self.manifest.read_text(encoding='utf-8')).get('active_profile')
+        except (OSError, ValueError, AttributeError):
+            return None
+        return selected if isinstance(selected, str) and Path(selected).name == selected else None
+
+    def _to_history(self, filename):
+        """Move ``<folder>/<filename>`` into ``history/`` (kept, no longer used); returns the new path."""
+        source = self.folder / filename
+        if not source.is_file():
+            return None
+        history = self.folder / self.HISTORY
+        history.mkdir(parents=True, exist_ok=True)
+        target = history / filename
+        n = 1
+        while target.exists():
+            target = history / f'{source.stem}_{n}{source.suffix}'
+            n += 1
+        source.replace(target)
+        logger.info('Reference ROI profile %s moved to %s', filename, target)
+        return target
+
+    def archive_unused(self, dry_run=False):
+        """Move every profile file other than the active one into ``history/``; returns the moved
+        paths (with ``dry_run``: the files that would be moved, nothing moved)."""
+        active = self._active_filename()
+        moved = []
+        if self.folder.is_dir():
+            for path in sorted(self.folder.glob('*.json')):
+                if path.name != 'active.json' and path.name != active:
+                    moved.append(path if dry_run else self._to_history(path.name))
+        return [p for p in moved if p is not None]
+
     def save_active(self, profile):
         """Validate, store as a new immutable file and make it the active profile.
+
+        The profile it replaces is moved to ``history/``.
 
         Args:
             profile: Profile to save; its ``profile_id`` and ``created_at`` are ignored
@@ -176,11 +223,13 @@ class ReferenceROIStore:
         filename = saved.profile_id + '.json'
         self._atomic(self.folder / filename, saved.to_dict())
         self._atomic(self.manifest, {'format_version': 1, 'active_profile': filename})
+        self.archive_unused()
         return saved
 
     def clear_active(self):
-        """Deselect the active profile; saved profile files are kept."""
+        """Deselect the active profile; its file is moved to ``history/`` (kept, not deleted)."""
         self._atomic(self.manifest, {'format_version': 1, 'active_profile': None})
+        self.archive_unused()
 
 def select_rgb(frame, wavelengths, targets=(645., 555., 465.)):
     """Extract three channels from a corrected/binned spectrogram, preserving y.

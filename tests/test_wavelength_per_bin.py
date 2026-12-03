@@ -9,8 +9,7 @@ import pytest
 from controllers.scan_controller import ScanController
 from hsi_fakes import FakeCamera, H, W
 from modules.acquisition import AcquisitionEngine, AcquisitionSink
-from modules.configuration import ConfigStore
-from modules.contracts import CalibrationStore, CameraSetting
+from modules.contracts import CalibrationStore, CameraProfile, CameraSetting
 from modules.wavelength_calibration import fit_wavelength
 from windows.integrations import calibration_store
 
@@ -67,13 +66,11 @@ def test_engine_uses_each_bins_calibration_and_keeps_m_c_without_one(tmp_path, c
 
 
 def test_controller_lookup_reads_the_file_of_the_current_setting(tmp_path):
-    configuration = ConfigStore(tmp_path / 'config')
-    folder = configuration.wavelength_folder('GenICam')
-    assert folder == tmp_path.resolve() / 'calibration' / 'wavelength' / 'genicam'
-    host = SimpleNamespace(config=SimpleNamespace(_config_store=configuration, camera_backend='GenICam',
-                                                  smile_map_folder=str(tmp_path / 'smile')))
+    camera = CameraProfile.for_camera(tmp_path / 'camera_profiles', 'GenICam', 'fxo992MXGE-T', '151498')
+    folder = camera.wavelength_folder
+    host = SimpleNamespace(config=SimpleNamespace(camera_backend='GenICam', camera_profile=camera))
     assert calibration_store(host).wavelength_folder == folder    # the modules save where the scan reads
-    store = CalibrationStore(folder, tmp_path / 'smile')
+    store = CalibrationStore(folder, camera.smile_folder)
     store.save_wavelength(fit_wavelength([0, 50], [900.0, 960.0], 2, (H, W // 2), H // 2),
                           CameraSetting('genicam', 0, 2, True, (H, W // 2)))
 

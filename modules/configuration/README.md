@@ -3,8 +3,10 @@
 ## Overview
 
 `ConfigStore` persists the application settings as a **split `config/` directory**: one JSON
-file per section plus an `app.json` manifest that is published last, and the wavelength files
-under `calibration/wavelength/`. Writes are atomic (unique temp file, then replace), so a failed
+file per section plus an `app.json` manifest that is published last, and the base dispersion
+`config/wavelength_base.json`. Wavelength profiles live only in the camera profiles
+(`camera_profiles/<backend>/<model>_<serial>/wavelength/`); `active_wavelength` names one of
+them as the startup default (no copy). Writes are atomic (unique temp file, then replace), so a failed
 save cannot replace the active file. There is no Qt and no frame-loop I/O.
 
 ## Requirements
@@ -46,8 +48,8 @@ store.save_wavelength_default(profile, camera_config)
                            "sections": {"camera": "camera.json", "scan": "scan.json",
                                         "processing": "processing.json", "dark": "dark.json",
                                         "smile": "smile.json"},
-                           "wavelength_base": "calibration/wavelength/base.json",
-                           "active_wavelength": null | "calibration/wavelength/profile_<uuid>.json"}
+                           "wavelength_base": "config/wavelength_base.json",
+                           "active_wavelength": null | "camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<N>.json"}
     camera.json           camera_backend, camera_id, camera_index, cti_path, default_gain,
                           default_exposure_ms, default_bin
     scan.json             stage_type, scan_trim_extra_ms (optional, default 0)
@@ -58,15 +60,11 @@ store.save_wavelength_default(profile, camera_config)
                           wavelength_range_nm (optional, {camera_backend: [start_nm, end_nm] | null};
                           backend names are lower-cased, values rounded to 0.1 nm, start < end;
                           missing/null = the full calibrated range; written by the Scan Window)
-    dark.json             dark_frame_folder (older per-backend darks, read as a fallback), dark_frame_n_frames
-    smile.json            smile_map_folder (older per-backend Smile models, read as a fallback)
+    dark.json             dark_frame_n_frames
+    smile.json            {} (smile models live in the camera profile)
     camera_<uuid>.json    legacy only: older versions wrote it on Save as Default; used until camera.json is edited after it
-  calibration/wavelength/
-    base.json             {"m": nm/px (unbinned), "c": nm, "units": "nm"}
-    profile_<uuid>.json   WavelengthCalibration fields (format_version 1, units "nm", stage) plus
-                          "compatibility": {camera_backend, camera_id, camera_index, raw_inverted, camera_bin}
-    <backend>/wavelength_bin<N>.json   older layout, read as a fallback (wavelength_folder(backend));
-    <backend>/resolution_bin<N>.json   new files go to the camera profile below
+    wavelength_base.json  {"m": nm/px (unbinned), "c": nm, "units": "nm"} (moved here from the older
+                          calibration/wavelength/base.json by repair_missing)
 camera_profiles/<backend>/<model>_<serial>/      one physical camera (modules.contracts.CameraProfile;
                           root: camera.json camera_profile_folder, optional, default "camera_profiles")
     profile.json          backend, model, serial, created_at, last_opened_at, frame size and bin at open

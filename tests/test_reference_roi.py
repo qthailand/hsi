@@ -15,7 +15,16 @@ def test_persistence_and_deactivation(tmp_path):
     saved=store.save_active(ReferenceROIProfile('White reference',20,40,CONTEXT))
     assert ReferenceROIStore(tmp_path).load_active()==saved
     store.clear_active();assert store.load_active() is None
-    assert (store.folder/(saved.profile_id+'.json')).exists()
+    assert not (store.folder/(saved.profile_id+'.json')).exists()          # not in use: kept in history/
+    assert (store.folder/'history'/(saved.profile_id+'.json')).exists()
+
+def test_a_new_profile_moves_the_previous_one_to_history(tmp_path):
+    store=ReferenceROIStore(tmp_path/'reference_roi')
+    first=store.save_active(ReferenceROIProfile('first',20,40,CONTEXT))
+    second=store.save_active(ReferenceROIProfile('second',30,50,CONTEXT))
+    assert sorted(p.name for p in store.folder.glob('*.json'))==sorted(['active.json',second.profile_id+'.json'])
+    assert [p.name for p in (store.folder/'history').iterdir()]==[first.profile_id+'.json']
+    assert store.load_active()==second
 
 @pytest.mark.parametrize('key,value',[('camera_bin',2),('raw_inverted',False),('spatial_height',60),('camera_id',1)])
 def test_compatibility(key,value):

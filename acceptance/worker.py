@@ -166,11 +166,9 @@ def replay_camera_class():
 def apply_production_dark(backend, cfg, profile, identity):
     """The dark the application would load for this setting (read only); ``None`` if none."""
     from modules.dark import DarkFrameLibrary, select_dark
-    own, legacy = Path(profile.dark_folder), Path(cfg.dark_frame_folder)
-    if not own.exists() and not legacy.exists():
+    if not Path(profile.dark_folder).exists():
         return None
-    library = DarkFrameLibrary(folder=str(own if own.exists() else legacy), n_frames=cfg.dark_frame_n_frames,
-                               fallback_folder=str(legacy) if own.exists() and legacy.exists() else None,
+    library = DarkFrameLibrary(folder=str(profile.dark_folder), n_frames=cfg.dark_frame_n_frames,
                                camera_model=profile.model, camera_serial=profile.serial)
     selection = select_dark(library, int(identity["bin"]), float(identity["exposure_ms"]), float(identity["gain"]),
                             tuple(identity["frame_shape"]), temperature=identity.get("sensor_temperature_c"))

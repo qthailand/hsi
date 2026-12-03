@@ -26,8 +26,8 @@ the same row used by wavelength calibration.
 
 **Apply to camera (bin N)**: stores the analysed model for the frame's camera setting as
 `camera_profiles/<backend>/<model>_<serial>/smile/smile_model_bin<N>.npz` (the open camera's
-profile; the file the HSI runtime loads for that bin; the previous one is copied to `history/`;
-models in the older `smile_maps/<backend>/` are still read when the profile has none) and emits `applyRequested(path)` so the host loads it into
+profile; the file the HSI runtime loads for that bin, from no other folder; the previous one is
+copied to `history/`) and emits `applyRequested(path)` so the host loads it into
 the live session. It is refused when the camera has moved to another bin/size since the frame was
 grabbed. The wavelength calibration for Spectral Quality is loaded automatically from the store
 for the same setting; *Load wavelength calibration…* overrides it.
@@ -78,8 +78,8 @@ corrected = corrector.transform(raw_frame, crop=True)
 
 # live pipeline (HSI): one model per hardware bin, dtype preserved, no crop
 from modules.smile.runtime import SmileRuntime
-rt = SmileRuntime("camera_profiles/poa/Apollo-M_MAX_CAMP7161/smile", fallback_folder="smile_maps/poa")
-rt.set_bin(1)                                     # smile_model_bin1.npz: own folder first, then the fallback
+rt = SmileRuntime("camera_profiles/poa/Apollo-M_MAX_CAMP7161/smile")
+rt.set_bin(1)                                     # smile_model_bin1.npz of that folder (none: no correction)
 out = rt.apply(sensor_frame)                      # same shape and dtype; unchanged if no model
 ```
 

@@ -1,7 +1,12 @@
 # Configuration — single source of truth
 
-Settings are split into one JSON file per concern under `config/`, plus the wavelength
-calibration files under `calibration/wavelength/`. The old `backend.json` is not used: no
+Settings are split into one JSON file per concern under `config/`. Every calibration (dark,
+smile, wavelength, FWHM, radiometric, flat-field, saturation, reference ROI) lives only in the
+open camera's profile, `camera_profiles/<backend>/<model>_<serial>/`, and each of its folders
+keeps only the files in use: a replaced file moves to that folder's `history/`. Files of the
+older folders (`dark_frames/`, `smile_maps/`, `calibration/`) are moved into the profile once
+when the camera opens (`modules.profile_migration`; `python -m modules.profile_migration`
+lists or, with `--apply`, moves them for every backend). The old `backend.json` is not used: no
 runtime code reads or falls back to it. (How this layout came about:
 [HISTORY.md](HISTORY.md), patch 4.)
 
@@ -27,9 +32,10 @@ config/processing.json: orientation, spectral resolution (bin width) and RGB tar
   spectrogram stays full sensor and the cube's wavelength list gives the kept bands. Missing,
   {} or null = the full calibrated range. Set it with the Wavelength Range box in the Scan
   window (saved for the next start only by main.py, and only after a change you made).
-config/dark.json: reference directory and capture frame count.
-config/smile.json: model directory.
-calibration/wavelength/base.json: base slope/intercept when no profile is selected.
+config/dark.json: capture frame count (darks are stored in the camera profile's dark/).
+config/smile.json: empty (smile models are stored in the camera profile's smile/).
+config/wavelength_base.json: base slope/intercept when no profile is selected (an older
+calibration/wavelength/base.json is moved here at startup).
 These are project-relative paths, independent of the shell working directory.
 
 The existing AppConfig API remains the in-memory settings object. File reads
@@ -37,17 +43,17 @@ occur at startup; there is no file read/write inside the per-frame processing.
 Missing files/fields, malformed values or a missing active calibration raise an
 explicit error. If the camera/bin/orientation no longer matches the active profile
 (for example the camera was changed in camera.json), the profile is not applied:
-a warning is logged and base.json is used, so the camera change always takes effect.
+a warning is logged and wavelength_base.json is used, so the camera change always takes effect.
 The selected profile's saved dimensions are checked against actual camera geometry.
 
-Per camera setting: calibration/wavelength/<backend>/wavelength_bin<N>.json, written by
+Per camera setting: camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<N>.json, written by
 "Apply & Save for this setting". When the scan window starts streaming and after every
 bin change, the file of the current backend and bin is used if its camera index,
 orientation (raw_inverted) and frame size match; it takes precedence over the m/c above.
 If there is no such file (or it does not match), the current m/c are kept and a warning
 is logged.
 
-Per camera setting: calibration/wavelength/<backend>/resolution_bin<N>.json, written by
+Per camera setting: camera_profiles/<backend>/<model>_<serial>/wavelength/resolution_bin<N>.json, written by
 "Save FWHM for this setting" in the FWHM / Spectral Resolution window (median FWHM in nm
 over the measured lines). Used only when resolution_source is "fwhm": at stream start,
 after every bin change and after a new FWHM is saved (deferred while a scan runs).
@@ -63,17 +69,18 @@ must use matching camera geometry and orientation; fitting a same-size image doe
 not establish camera identity. The profile source is the currently connected camera
 when saving as default, so users must verify any imported profile belongs to it.
 
-Profiles have unique filenames. app.json selects the active one. Save as Default
-writes the profile's hardware bin as default_bin into camera.json itself, so
+Save as Default stores no copy: app.json's active_wavelength names the camera profile's own
+wavelength_bin<N>.json (the file "Apply & Save" just wrote; the one it replaced is in that
+folder's history/). It writes the profile's hardware bin as default_bin into camera.json itself, so
 camera.json is always the file to edit. (Older versions wrote a generated
 camera_<id>.json and pointed app.json at it; such a file is used only until
 camera.json is edited after it, and the next Save as Default points app.json back
-at camera.json.) Old profile files remain
-available for recovery. Failures are reported; a successful session apply can
+at camera.json.) Older profile_<uuid>.json copies are moved to the camera
+profile's wavelength/history/ when the camera opens. Failures are reported; a successful session apply can
 remain active even if persistence fails. No fitting or coefficient updates occur
 while scanning/dark capture. The existing m_base=m_fitted/hardware_bin convention
 is retained, without additional bin-center offsets.
 
 To clear an incompatible default, set active_wavelength to null in app.json;
-the explicit base.json calibration is then used. This does not restore a legacy file.
+the explicit wavelength_base.json calibration is then used. This does not restore a legacy file.
 

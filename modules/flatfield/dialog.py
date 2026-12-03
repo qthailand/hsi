@@ -48,7 +48,7 @@ from modules.radiometric.reference import scan_temperature_c
 from modules.radiometric.reference_dialog import RadiometricReferenceDialog, _escape
 
 from .core import DEFAULT_LAMP_RESIDUAL, DEFAULT_MIN_COVERAGE, compute_flatfield
-from .store import FlatFieldStore, _key_problems, next_scan_text, plan_for_result
+from .store import HISTORY_FOLDER, FlatFieldStore, _key_problems, next_scan_text, plan_for_result
 
 _GUIDE_COLOR = "#2A9D8F"
 
@@ -612,7 +612,8 @@ def draw_next_scan(ax, plan, lines, enough=False):
 def _plan_of(profile):
     """The next-scan advice for ``profile`` (``FlatFieldStore.next_scan``), or ``None``."""
     try:
-        return FlatFieldStore(profile.folder.parent).next_scan(profile)
+        folder = profile.folder.parent                  # the store, or its history/
+        return FlatFieldStore(folder.parent if folder.name == HISTORY_FOLDER else folder).next_scan(profile)
     except Exception:
         logger.exception("No next-scan advice for %s", profile.id)
         return None

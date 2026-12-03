@@ -64,15 +64,13 @@ def check_profiles(config, identity: dict) -> Dict[str, Readiness]:
     shape = tuple(identity.get("frame_shape") or ())
 
     # dark reference: the scan controller's lookup, without creating the folder
-    if not Path(profile.dark_folder).exists() and not Path(config.dark_frame_folder).exists():
-        out["dark"] = Readiness("dark", MISSING, "no dark folder")
+    if not Path(profile.dark_folder).exists():
+        out["dark"] = Readiness("dark", MISSING, "no dark folder in the camera profile")
     else:
         try:
             from modules.dark import DarkFrameLibrary, select_dark
-            # the library creates a missing folder: only open folders that exist (read only)
-            own, legacy = Path(profile.dark_folder), Path(config.dark_frame_folder)
-            library = DarkFrameLibrary(folder=str(own if own.exists() else legacy), n_frames=config.dark_frame_n_frames,
-                                       fallback_folder=str(legacy) if own.exists() and legacy.exists() else None,
+            # the library creates a missing folder: only open a folder that exists (read only)
+            library = DarkFrameLibrary(folder=str(profile.dark_folder), n_frames=config.dark_frame_n_frames,
                                        camera_model=profile.model, camera_serial=profile.serial)
             selection = select_dark(library, camera_bin, float(identity["exposure_ms"]), float(identity["gain"]),
                                     shape or None, temperature=identity.get("sensor_temperature_c"))

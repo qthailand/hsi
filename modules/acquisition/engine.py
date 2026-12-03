@@ -245,8 +245,10 @@ class AcquisitionEngine:
         self._fwhm_nm = None                      # FWHM stored for the current setting (nm), or None
         self._pending_resolution_reload = False
         camera_profile = getattr(config, 'camera_profile', None)   # the open camera's folders (host sets it)
-        self._smile = (SmileRuntime(camera_profile.smile_folder, fallback_folder=config.smile_map_folder)
-                       if camera_profile is not None else SmileRuntime(config.smile_map_folder))
+        # Smile models come from the camera profile only; ``smile_map_folder`` is for stand-alone
+        # use without a profile (tests, ``python -m modules.acquisition``).
+        self._smile = SmileRuntime(camera_profile.smile_folder if camera_profile is not None
+                                   else getattr(config, 'smile_map_folder', None))
         self._preprocessor = PreprocessingRuntime(getattr(config, 'preprocessing_backend', 'auto'))
         self._shared_preprocessing = getattr(getattr(type(backend), 'read_frame', None), '__qualname__', '') == 'AbstractCameraBackend.read_frame'
         self._passthrough_dark = DarkProcessor()

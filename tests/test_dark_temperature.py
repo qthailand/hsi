@@ -42,19 +42,17 @@ def test_nearest_temperature_wins_and_unknown_assumes_60(tmp_path):
     assert lib.load(1, 10.0, 2.0, temperature=20.0) is None                    # other gain
 
 
-def test_recapture_at_same_degree_replaces_and_legacy_is_only_a_fallback(tmp_path):
+def test_recapture_at_same_degree_replaces_and_moves_the_untagged_dark_to_history(tmp_path):
     lib = DarkFrameLibrary(str(tmp_path), n_frames=2)
     capture(lib, 7, None)                                   # no temperature: legacy name
     assert lib.load(1, 10.0, 1.0, temperature=25.0)['temperature'] is None
-    capture(lib, 8, 25.2)
+    capture(lib, 8, 25.2)                                   # the untagged one is never picked again
     capture(lib, 9, 24.8)                                   # same whole degree: replaces
-    assert sorted(os.listdir(tmp_path)) == ['dark_b1_e10.0_g1.0.npz', 'dark_b1_e10.0_g1.0_t+25.npz', 'history']
-    kept = os.listdir(tmp_path / 'history')                 # the replaced capture is kept, not lost
-    assert len(kept) == 1 and kept[0].startswith('dark_b1_e10.0_g1.0_t+25.')
-    assert lib.load(1, 10.0, 1.0, temperature=90.0)['mean'][0, 0] == 9         # legacy never preferred
+    assert sorted(os.listdir(tmp_path)) == ['dark_b1_e10.0_g1.0_t+25.npz', 'history']
+    kept = sorted(os.listdir(tmp_path / 'history'))         # replaced captures are kept, not lost
+    assert len(kept) == 2 and kept[0].startswith('dark_b1_e10.0_g1.0.') and kept[1].startswith('dark_b1_e10.0_g1.0_t+25.')
+    assert lib.load(1, 10.0, 1.0, temperature=90.0)['mean'][0, 0] == 9
     lib.delete(1, 10.0, 1.0, temperature=25.0)
-    assert lib.load(1, 10.0, 1.0, temperature=25.0)['mean'][0, 0] == 7
-    lib.delete(1, 10.0, 1.0)
     assert not lib.exists(1, 10.0, 1.0)
 
 

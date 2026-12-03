@@ -599,7 +599,7 @@ class MainWindow(QMainWindow):
             cfg = {}
             for key in ('m', 'c', 'pixel_size', 'resolution',
                         'raw_inverted', 'default_bin',
-                        'dark_frame_folder', 'dark_frame_n_frames',
+                        'dark_frame_n_frames',
                         'camera_backend', 'default_gain',
                         'default_exposure_ms'):
                 if hasattr(self.config, key):

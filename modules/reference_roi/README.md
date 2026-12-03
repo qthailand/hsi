@@ -28,7 +28,7 @@ that answers `previewRequested`).
 ```python
 from modules.reference_roi import ReferenceROIWidget, ReferenceROIStore
 
-store = ReferenceROIStore(project_root)
+store = ReferenceROIStore(camera_profile.reference_roi_folder)   # one store per camera
 widget = ReferenceROIWidget()
 widget.previewRequested.connect(start_preview_scan)       # host scans, then:
 #   widget.accept_preview(rgb_uint8_image, context_dict)   # or widget.fail_preview(msg)
@@ -52,17 +52,19 @@ scan frame and `compose_preview(columns)` at the end.
 * `compatibility` dict keys: `camera_backend`, `camera_id`, `camera_index`,
   `camera_bin`, `raw_inverted`, `spatial_height`. `ReferenceROIProfile.matches(ctx)`
   compares them; changes to wavelength bin count do not invalidate spatial rows.
-* Files in `<project>/calibration/reference_roi/`: `<profile_id>.json` (never
-  rewritten, `format_version` 1) and `active.json`
-  (`{"format_version": 1, "active_profile": "<file>.json" | null}`). Unknown versions
-  are rejected with `ValueError`. Deactivating keeps profile files.
+* Files in the camera profile's `reference_roi/`
+  (`camera_profiles/<backend>/<model>_<serial>/reference_roi/`): `<profile_id>.json` (the
+  active profile, never rewritten, `format_version` 1), `active.json`
+  (`{"format_version": 1, "active_profile": "<file>.json" | null}`) and `history/` (profiles
+  replaced or deactivated: moved there, not deleted). Unknown versions are rejected with
+  `ValueError`.
 
 ## API summary
 
 * `ReferenceROIProfile(name, y_start, y_end, compatibility)`: `validate()`,
   `matches(context)`, `to_dict()`, `from_dict(data)`.
-* `ReferenceROIStore(project_root)`: `load_active()`, `save_active(profile)`,
-  `clear_active()`.
+* `ReferenceROIStore(folder)`: `load_active()`, `save_active(profile)`,
+  `clear_active()`, `archive_unused(dry_run=False)`.
 * `select_rgb(frame, wavelengths, targets=(645., 555., 465.))`,
   `compose_preview(columns)`.
 * `ReferenceROIWidget`: slots `accept_preview`, `fail_preview`, `set_busy`; signals
@@ -92,9 +94,10 @@ preserved, with no crop or vertical resize in stored coordinates. Stop cancels
 this preview; use existing stage controls to reposition before another scan.
 Preview is capped at 2048 RGB columns and automatically stops at that limit.
 
-Profiles live in `calibration/reference_roi/`; `active.json` selects one immutable
-profile file. Files are atomically published. Restarting loads the active profile.
-Deactivate clears the selection while retaining saved profile files. Matching
+Profiles live in the open camera's profile (`reference_roi/`); `active.json` selects the one
+immutable profile file kept there, earlier ones are in `history/`. Files are atomically
+published. Opening the camera loads its active profile. Deactivate clears the selection and
+moves the profile file to `history/`. Matching
 camera backend/id/index, sensor bin, orientation and spatial height is required
 before the yellow GUI overlay is shown on the live spectrogram. Changes to
 wavelength bin count do not invalidate spatial coordinates.

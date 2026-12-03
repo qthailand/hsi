@@ -1,17 +1,19 @@
-"""Split configuration and atomically selected wavelength profiles.
+"""Split configuration and the startup (default) wavelength profile.
 
-app.json is published last;
-profile writes use unique names so a failed save cannot replace the active one.
-Paths are resolved against the project directory. Missing files are recreated from
-defaults by :meth:`ConfigStore.repair_missing` (unreadable ones are never overwritten).
+app.json is published last. Paths are resolved against the project directory. Missing files
+are recreated from defaults by :meth:`ConfigStore.repair_missing` (unreadable ones are never
+overwritten).
 
 Layout (project root = parent of the settings directory)::
 
     config/app.json                      manifest: format_version, sections, wavelength_base, active_wavelength
     config/<section>.json                camera, scan, processing, dark, smile (keys in SECTIONS)
-    calibration/wavelength/base.json     {"m", "c", "units": "nm"} (unbinned base dispersion)
-    calibration/wavelength/profile_<uuid>.json   saved profile + "compatibility" block
-    calibration/wavelength/<backend>/wavelength_bin<N>.json   per camera setting (see wavelength_folder)
+    config/wavelength_base.json          {"m", "c", "units": "nm"} (unbinned base dispersion)
+
+Wavelength profiles are not stored here: they live in the camera profile
+(``camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<N>.json``, see
+``modules.contracts.CalibrationStore``). ``active_wavelength`` names the one of those files that
+gives ``m``/``c`` at startup (:meth:`ConfigStore.save_wavelength_default`); no copy is made.
 
 Data conventions:
     ``m`` is nm per pixel (unbinned sensor), ``c`` is nm, exposure is ms.
@@ -19,7 +21,7 @@ Data conventions:
 Threading:
     Not thread-safe; use from one thread at a time and never in the frame loop.
 """
-from dataclasses import asdict
+
 import json
 import logging
 import math
@@ -33,9 +35,13 @@ SECTIONS={
  'camera':('camera_backend','camera_id','camera_index','cti_path','default_gain','default_exposure_ms','default_bin','sensor_pixel_size','target_temperature_c','camera_profile_folder'),
  'scan':('stage_type','rotation_degree','rotation_speed_dps','linear_distance_mm','linear_speed_um_s','free_duration_s','scan_trim_extra_ms','stage_device'),
  'processing':('resolution','resolution_source','fwhm_step_factor','raw_inverted','rgb_target_wavelengths','preprocessing_backend','profile_timing','saturation_tracking','wavelength_range_nm'),
- 'dark':('dark_frame_folder','dark_frame_n_frames'),
- 'smile':('smile_map_folder',),
+ 'dark':('dark_frame_n_frames',),
+ 'smile':(),
 }
+#: Where the base dispersion file is kept (relative to the project root).
+WAVELENGTH_BASE='config/wavelength_base.json'
+#: Where it was kept before (moved to :data:`WAVELENGTH_BASE` by :meth:`ConfigStore.repair_missing`).
+LEGACY_WAVELENGTH_BASE='calibration/wavelength/base.json'
 
 class ConfigStore:
     """Reads and writes the split settings directory and the active wavelength profile.
@@ -110,7 +116,7 @@ class ConfigStore:
             path=self.directory/(section+'.json')
             self._atomic(path,{k:data[k] for k in keys if k in data})
             refs[section]=path.name
-        base=self.root/'calibration'/'wavelength'/'base.json'
+        base=self.root/WAVELENGTH_BASE
         self._atomic(base,{'m':data['m'],'c':data['c'],'units':'nm'})
         self._atomic(self.manifest,{'format_version':1,'sections':refs,'wavelength_base':str(base.relative_to(self.root)),'active_wavelength':None})
 
@@ -122,7 +128,8 @@ class ConfigStore:
 
         * ``app.json``: a new manifest naming ``<section>.json`` and the base file, no active profile.
         * ``<section>.json``: the section's keys from ``defaults`` (an existing file is kept).
-        * ``calibration/wavelength/base.json``: ``m``/``c`` from ``defaults``.
+        * ``config/wavelength_base.json``: ``m``/``c`` from ``defaults``. One still at its older
+          place (``calibration/wavelength/base.json``) is moved there instead.
         * The ``active_wavelength`` profile: not rebuilt; the manifest stops naming it, so the
           base ``m``/``c`` (and the per-camera ``wavelength_bin<N>.json`` files) are used.
 
@@ -141,7 +148,7 @@ class ConfigStore:
         if self.manifest.exists():
             manifest=self._read(self.manifest);changed=False
         else:
-            manifest={'format_version':1,'sections':{},'wavelength_base':'calibration/wavelength/base.json','active_wavelength':None}
+            manifest={'format_version':1,'sections':{},'wavelength_base':WAVELENGTH_BASE,'active_wavelength':None}
             changed=True;note(f'{self._show(self.manifest)} was missing; recreated')
         if manifest.get('format_version')!=1:return repaired          # read() reports it
         sections=manifest.setdefault('sections',{})
@@ -154,7 +161,14 @@ class ConfigStore:
                 if sections[section]!=path.name:sections[section]=path.name;changed=True
                 self._atomic(path,{k:defaults[k] for k in keys if k in defaults})
                 note(f'{self._show(path)} was missing; recreated with default {section} settings')
-        base=self.root/manifest.setdefault('wavelength_base','calibration/wavelength/base.json')
+        if manifest.setdefault('wavelength_base',WAVELENGTH_BASE)!=WAVELENGTH_BASE:
+            old=self.root/manifest['wavelength_base'];new=self.root/WAVELENGTH_BASE
+            if old.exists() and not new.exists():
+                new.parent.mkdir(parents=True,exist_ok=True);old.replace(new)
+                logger.info('Wavelength base moved from %s to %s',self._show(old),self._show(new))
+            if new.exists() or not old.exists():
+                manifest['wavelength_base']=WAVELENGTH_BASE;changed=True
+        base=self.root/manifest['wavelength_base']
         if not base.exists():
             self._atomic(base,{'m':defaults['m'],'c':defaults['c'],'units':'nm'})
             note(f"{self._show(base)} was missing; recreated with default m={defaults['m']}, c={defaults['c']} nm "
@@ -207,8 +221,9 @@ class ConfigStore:
         if active:
             bundle=self._read(self.root/active)
             profile=WavelengthCalibration.load(self.root/active)
-            expected=bundle['compatibility']
             current={'camera_backend':str(data['camera_backend']).lower(),'camera_id':int(data['camera_id']),'camera_index':int(data.get('camera_index',0)),'raw_inverted':bool(data['raw_inverted']),'camera_bin':int(data['default_bin'])}
+            expected=self._compatibility(bundle)
+            current={k:current.get(k) for k in expected}
             if current!=expected:
                 # The camera/bin/orientation was changed (e.g. camera.json edited): never apply a fit
                 # measured on another setting, but do not block startup either; use the base m/c.
@@ -218,13 +233,25 @@ class ConfigStore:
                 data['_wavelength_profile']=profile
         return data
 
-    def wavelength_folder(self,camera_backend):
-        """Folder of the per-setting wavelength profiles (``wavelength_bin<N>.json``) of one backend.
+    @staticmethod
+    def _compatibility(bundle):
+        """The camera setting a stored profile is valid for, as compared by :meth:`read`.
 
-        These files (``modules.contracts.CalibrationStore``) take precedence over the ``m``/``c``
-        returned by :meth:`read` for the camera bin they were measured at.
+        A per-bin file of a camera profile has a ``camera_setting`` block (backend, index, bin,
+        orientation); older ``profile_<uuid>.json`` files had a ``compatibility`` block (with
+        the camera id too).
         """
-        return self.root/'calibration'/'wavelength'/str(camera_backend).lower()
+        if 'compatibility' in bundle:
+            return dict(bundle['compatibility'])
+        s=bundle['camera_setting']
+        return {'camera_backend':str(s['camera_backend']).lower(),'camera_index':int(s.get('camera_index',0)),
+                'raw_inverted':bool(s.get('raw_inverted',False)),'camera_bin':int(s['camera_bin'])}
+
+    def set_active_wavelength(self,path):
+        """Point ``active_wavelength`` at ``path`` (a file under the project root), or clear it (``None``)."""
+        manifest=self._read(self.manifest)
+        manifest['active_wavelength']=None if path is None else Path(path).resolve().relative_to(self.root).as_posix()
+        self._atomic(self.manifest,manifest)
 
     def _section_path(self,manifest,section):
         """File holding ``section``: the one named in the manifest, unless ``<section>.json`` was edited later.
@@ -298,38 +325,42 @@ class ConfigStore:
         if value is not None:entries[entry]=value
         return self.update_section(section,{key:entries})
 
-    def save_wavelength_default(self,profile,config):
-        """Persist after successful worker application, preserving split settings.
+    def save_wavelength_default(self,profile,path):
+        """Make the stored profile ``path`` the startup default, preserving split settings.
 
-        Writes a new ``calibration/wavelength/profile_<uuid>.json`` (profile fields plus a
-        ``compatibility`` block), republishes ``app.json`` with ``active_wavelength`` pointing
-        at the new profile (and its camera section at ``camera.json``), then writes the
-        profile's bin as ``default_bin`` into ``camera.json``. Older files are not deleted.
+        ``path`` is the file the profile was saved to in the camera profile
+        (``.../wavelength/wavelength_bin<N>.json``, ``CalibrationStore.save_wavelength``); no copy
+        is written, so the camera profile stays the only place wavelength profiles live.
+        Republishes ``app.json`` with ``active_wavelength`` pointing at it (and its camera
+        section at ``camera.json``), then writes the profile's bin as ``default_bin`` into
+        ``camera.json``.
 
         Args:
             profile: A ``WavelengthCalibration`` (validated here).
-            config: Object with ``camera_backend`` (str), ``camera_id``, ``camera_index``
-                and ``raw_inverted`` attributes describing the camera the profile was
-                measured with.
+            path: The stored profile file; it must lie under the project root and hold ``profile``.
 
         Returns:
-            pathlib.Path: The profile file that was written.
+            pathlib.Path: ``path`` (resolved).
 
         Raises:
-            ValueError: The profile is invalid.
+            ValueError: The profile is invalid, or ``path`` is outside the project or holds another profile.
+            OSError: ``path`` cannot be read.
             KeyError: The manifest or camera section lacks required keys.
         """
         profile.validate()
-        path=self.root/'calibration'/'wavelength'/('profile_'+uuid.uuid4().hex+'.json')
-        data=asdict(profile);data.update(format_version=1,units='nm',stage='post_dark_hot_pixel_orientation')
-        data['compatibility']={'camera_backend':config.camera_backend.lower(),'camera_id':config.camera_id,'camera_index':config.camera_index,'raw_inverted':config.raw_inverted,'camera_bin':profile.camera_bin}
-        self._atomic(path,data)
+        path=Path(path).resolve()
+        try:path.relative_to(self.root)
+        except ValueError:raise ValueError(f'{path} is not inside {self.root}') from None
+        stored=WavelengthCalibration.load(path)
+        if (int(stored.camera_bin)!=int(profile.camera_bin) or not math.isclose(stored.base_m,profile.base_m,rel_tol=1e-12)
+                or not math.isclose(stored.c,profile.c,rel_tol=1e-12)):
+            raise ValueError(f'{path.name} does not hold this wavelength profile')
         manifest=self._read(self.manifest)
         source=self._section_path(manifest,'camera')
         camera=self._read(source)
         camera_path=self.directory/'camera.json'
         manifest['sections']['camera']=camera_path.name
-        manifest['active_wavelength']=str(path.relative_to(self.root)).replace('\\','/')
+        manifest['active_wavelength']=path.relative_to(self.root).as_posix()
         self._atomic(self.manifest,manifest)
         # camera.json stays the one file users edit: the startup bin is written into it, not a copy.
         if camera['default_bin'] != profile.camera_bin or source!=camera_path:

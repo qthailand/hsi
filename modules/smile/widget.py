@@ -915,8 +915,6 @@ class SmileCorrectionWidget(DashboardMixin, QWidget):
                 text += "  ·  no model stored yet"
             else:
                 text += f"  ·  stored model: {path.name}"
-                if self._store.is_fallback(path):
-                    text += " (older file of unknown camera)"
         self.lbl_setting.setText(text)
 
     def _update_apply_state(self) -> None:

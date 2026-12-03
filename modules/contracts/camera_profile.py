@@ -10,14 +10,19 @@ kept together, one folder per camera::
         smile/              smile_model_bin<N>.npz, history/                    (modules.smile)
         wavelength/         wavelength_bin<N>.json, resolution_bin<N>.json, history/
         radiometric/        ref_<date>_<time>/ (factors, ROI), active.json      (modules.radiometric)
-        flatfield/          flat_<date>_<time>/ (profile, ROI)                  (modules.flatfield)
+        flatfield/          flat_<date>_<time>/ (profile, ROI), history/       (modules.flatfield)
         saturation/         saturation_<format>_d<bits>s<bits>_bin<N>.json, history/ (modules.saturation_profile)
+        reference_roi/      <id>.json (the active ROI), active.json, history/   (modules.reference_roi)
+
+Every calibration is stored here and read from here only. Each folder holds only what is in use;
+a file (or reference folder) that a new one replaces is moved to that folder's ``history/``
+(kept for provenance: cubes name the files they were corrected with), never deleted.
 
 ``<model>`` and ``<serial>`` are what the camera SDK reports (characters outside
 ``A-Z a-z 0-9 . _ -`` become ``_``); a camera that reports neither gets ``unknown``. Files
 stored before camera profiles existed (``dark_frames/<backend>``, ``smile_maps/<backend>``,
-``calibration/wavelength/<backend>``) are not moved: hosts read them only as a fallback
-(see :class:`~modules.contracts.CalibrationStore`), since nothing records which camera made them.
+``calibration/wavelength/...``, ``calibration/reference_roi``) are moved into the profile once,
+when the camera is opened (:mod:`modules.profile_migration`); nothing reads those folders.
 
 The sensor's pixel pitch is entered once by the user (most SDKs do not report it) and kept in
 ``profile.json`` under ``"sensor"``; earlier entries move to ``"sensor_history"``::
@@ -210,6 +215,11 @@ class CameraProfile:
     def saturation_folder(self) -> Path:
         """Measured saturation levels per pixel format, bit depth and bin (``modules.saturation_profile``)."""
         return self.root / "saturation"
+
+    @property
+    def reference_roi_folder(self) -> Path:
+        """Active reference-ROI profile (``modules.reference_roi.ReferenceROIStore``)."""
+        return self.root / "reference_roi"
 
     @property
     def info_path(self) -> Path:

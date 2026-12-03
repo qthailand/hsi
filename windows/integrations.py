@@ -44,10 +44,9 @@ logger = logging.getLogger(__name__)
 def calibration_store(host):
     """The calibration store of the open camera (see :func:`config.calibration_store`).
 
-    Saves into the camera's profile, ``camera_profiles/<backend>/<model>_<serial>/``
+    Saves into and reads from the camera's profile only, ``camera_profiles/<backend>/<model>_<serial>/``
     (``wavelength/wavelength_bin<N>.json``, ``wavelength/resolution_bin<N>.json``,
-    ``smile/smile_model_bin<N>.npz``); the older per-backend folders
-    (``calibration/wavelength/<backend>``, ``config.smile_map_folder``) are read as a fallback.
+    ``smile/smile_model_bin<N>.npz``), of whichever camera is open at the time of each call.
     """
     from config import calibration_store as store_for
     return store_for(host.config)
@@ -606,10 +605,12 @@ class WavelengthIntegration(Integration):
         self.host.warn("Wavelength Calibration", message)
 
     def _store_applied(self, profile):
-        """Write an applied profile to the calibration store for the setting it was measured at."""
+        """Write an applied profile to the calibration store for the setting it was measured at.
+
+        Returns the file written, or ``None`` when it was not stored."""
         entry = self._pending_store.pop(id(profile), None)
         if entry is None or entry[0] is not profile:
-            return
+            return None
         _, widget, setting = entry
         try:
             path = calibration_store(self.host).save_wavelength(profile, setting)
@@ -623,17 +624,22 @@ class WavelengthIntegration(Integration):
                     widget.calibration_stored(profile, str(path), setting.label())
                 except RuntimeError:            # widget already closed
                     pass
+            return path
         except Exception as exc:
             self.host.warn("Wavelength Calibration", f"Applied for this session, but not saved for the setting: {exc}")
+            return None
 
     def _on_applied(self, profile):
-        self._store_applied(profile)
+        path = self._store_applied(profile)
         if profile is not self._pending_default:
             return
         self._pending_default = None
         config = self.host.config
         try:
-            config._config_store.save_wavelength_default(profile, config)
+            if path is None:
+                raise RuntimeError("it was not stored in the camera profile")
+            # the default names the camera profile's file: no second copy of the profile
+            config._config_store.save_wavelength_default(profile, path)
             config.default_bin = profile.camera_bin
             config._wavelength_profile = profile
             self.host.show_status("Wavelength calibration saved as startup default")
@@ -726,20 +732,28 @@ class ReferenceROIIntegration(Integration):
 
     def __init__(self, host):
         super().__init__(host)
-        from modules.reference_roi import ReferenceROIStore
-        self.store = ReferenceROIStore(host.config._config_store.root)
+        self.store = None             # the open camera's ReferenceROIStore (set by attach_scan)
+        self.profile = None
         self._pending = None          # (request_id, widget) of the running preview scan
         self._request_id = 0
-        try:
-            self.profile = self.store.load_active()
-        except Exception:
-            logger.exception('Cannot load active reference ROI profile')
-            self.profile = None
 
     def menu_entries(self):
         return [('Reference ROI Selection', self.open)]
 
+    def _bind_store(self, controller):
+        """Use the reference-ROI folder of ``controller``'s camera profile and load its active profile."""
+        from modules.reference_roi import ReferenceROIStore
+        camera_profile = getattr(controller, 'camera_profile', None)
+        self.store = None if camera_profile is None else ReferenceROIStore(camera_profile.reference_roi_folder)
+        self.profile = None
+        if self.store is not None:
+            try:
+                self.profile = self.store.load_active()
+            except Exception:
+                logger.exception('Cannot load active reference ROI profile')
+
     def attach_scan(self, controller):
+        self._bind_store(controller)
         controller.set_reference_roi_profile(self.profile)
         controller.reference_preview_ready = self._ready
         controller.reference_preview_failed = self._failed
@@ -806,6 +820,8 @@ class ReferenceROIIntegration(Integration):
     def _save_profile(self, widget, profile):
         try:
             controller = self.host.scan_controller
+            if self.store is None:
+                raise RuntimeError('Open the camera first: the ROI is stored in its camera profile')
             if profile is None:
                 self.store.clear_active()
                 saved = None

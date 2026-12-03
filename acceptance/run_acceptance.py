@@ -140,10 +140,7 @@ class Runner:
         return app_config.load_app_config(str(self.config_dir))
 
     def hashes(self, cfg) -> Dict[str, Dict[str, str]]:
-        folders = {"camera_profiles": Path(cfg.camera_profile_folder), "config": self.config_dir,
-                   "legacy_dark": Path(cfg.dark_frame_folder), "legacy_smile": Path(cfg.smile_map_folder)}
-        legacy_wavelength = PROJECT_ROOT / "calibration"
-        folders["legacy_calibration"] = legacy_wavelength
+        folders = {"camera_profiles": Path(cfg.camera_profile_folder), "config": self.config_dir}
         return {name: hash_tree(path) for name, path in folders.items()}
 
     # ── identity ────────────────────────────────────────────

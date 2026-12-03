@@ -7,6 +7,6 @@
     "dark": "dark.json",
     "smile": "smile.json"
   },
-  "wavelength_base": "calibration/wavelength/base.json",
-  "active_wavelength": "calibration/wavelength/profile_9a56ab951f1542ab908a78acb7ce1e2d.json"
+  "wavelength_base": "config/wavelength_base.json",
+  "active_wavelength": "camera_profiles/poa/Apollo-M_MAX_CAMP7161A470A1209000/wavelength/wavelength_bin2.json"
 }
