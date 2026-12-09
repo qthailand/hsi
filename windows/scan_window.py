@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
+from pathlib import Path
 
 import qtawesome as qta
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
@@ -35,6 +37,7 @@ from PyQt5.QtWidgets import (
 
 from config import AppConfig
 from modules.ui_kit.theme import PLOT_FOREGROUND
+from modules.ui_kit.title_bar import logo_label
 from modules.live_view.mapping import DisplayMapper
 from modules.live_view.image_canvas import (
     FOCUS_ROI_DEFAULT_HEIGHT,
@@ -152,6 +155,13 @@ class _NoWheelUnlessFocusedSpinBox(QDoubleSpinBox):
             event.ignore()
 
 
+logger = logging.getLogger(__name__)
+
+#: Partner logo pinned at the top of the settings column (left out when the file is missing).
+PARTNER_LOGO = Path(__file__).resolve().parents[1] / "assets" / "logo_narit_psu.png"
+PARTNER_LOGO_HEIGHT = 40
+#: Start Scan button: F5 starts; F6 starts and answers the unsaved-result question with Discard.
+START_SCAN_TOOLTIP = "Start Scan (F5)\nF6: start and discard an unsaved last scan (no save question)"
 #: Smallest width (px) of the settings column (right): three status cards and the camera form fit.
 INSPECTOR_MIN_WIDTH = 360
 #: Height (px) of the Start / Stop scan buttons pinned under the settings.
@@ -644,7 +654,7 @@ class ScanWindow(QWidget):
         # Start / Stop: always on screen at the bottom of the column, one of them at a time. They are
         # the live view's Start / Stop (its signals, F5 / Esc, set_scanning_ui); the image has none.
         self.start_scan_btn = QPushButton(qta.icon("fa5s.play", color="white"), "  Start scan")
-        self.start_scan_btn.setToolTip("Start Scan (F5)")
+        self.start_scan_btn.setToolTip(START_SCAN_TOOLTIP)
         self.stop_scan_btn = QPushButton(qta.icon("fa5s.stop", color="white"), "  Stop scan")
         self.stop_scan_btn.setToolTip("Stop Scan (Esc)")
         for button, colour, hover in ((self.start_scan_btn, "#1a9a55", "#22c06b"),
@@ -684,6 +694,14 @@ class ScanWindow(QWidget):
         inspector_layout = QVBoxLayout(inspector)
         inspector_layout.setContentsMargins(0, 0, 0, 0)
         inspector_layout.setSpacing(0)
+        # NARIT / PSU logo: top right of the column, pinned above the settings (they scroll, it stays)
+        self.partner_logo = logo_label(PARTNER_LOGO, PARTNER_LOGO_HEIGHT)
+        if self.partner_logo is not None:
+            logo_row = QHBoxLayout()
+            logo_row.setContentsMargins(12, 10, 12, 0)
+            logo_row.addStretch()
+            logo_row.addWidget(self.partner_logo, 0, Qt.AlignVCenter)
+            inspector_layout.addLayout(logo_row)
         inspector_layout.addWidget(scroll_area, 1)
         inspector_layout.addWidget(action_bar)
         inspector.setMinimumWidth(INSPECTOR_MIN_WIDTH)
@@ -709,6 +727,7 @@ class ScanWindow(QWidget):
         self._calibrating_cube = None       # the pending cube while its calibration runs
         self._calibration_token = 0         # counts calibration requests (stale results refused)
         self._result_at_risk = False        # the pending cube was never exported nor knowingly discarded
+        self._discard_without_asking = False   # F6: the start under way discards the unsaved result
         self._close_confirmed = False       # confirm_close() already asked for the close under way
         self._cal_win = None  # ★ keep reference
         self._spectro_viewer = None
@@ -857,13 +876,17 @@ class ScanWindow(QWidget):
 
         # F5 / Esc press Start / Stop Scan (nothing while that button is disabled), only with
         # the focus inside this window, so another module window never starts the stage.
+        # F6 starts like F5 but discards an unsaved last scan without the Save / Discard question.
         self.start_scan_shortcut = QShortcut(QKeySequence(Qt.Key_F5), self)
         self.stop_scan_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
         for shortcut, button in ((self.start_scan_shortcut, self.viewer.start_btn),
                                  (self.stop_scan_shortcut, self.viewer.stop_btn)):
             shortcut.setContext(Qt.WidgetWithChildrenShortcut)
             shortcut.activated.connect(button.click)
-        self.viewer.start_btn.setToolTip("Start Scan (F5)")
+        self.discard_scan_shortcut = QShortcut(QKeySequence(Qt.Key_F6), self)
+        self.discard_scan_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self.discard_scan_shortcut.activated.connect(self.start_scan_discarding)
+        self.viewer.start_btn.setToolTip(START_SCAN_TOOLTIP)
         self.viewer.stop_btn.setToolTip("Stop Scan (Esc)")
 
         self.open_cube_viewer_btn.clicked.connect(self._on_open_cube_viewer)
@@ -1126,14 +1149,35 @@ class ScanWindow(QWidget):
             return
         self.cube_ready.emit(self._pending_calibrated, self._pending_wavelengths)
 
+    def start_scan_discarding(self) -> None:
+        """F6: press Start Scan, answering the unsaved-result question with Discard without asking.
+
+        Nothing while Start is disabled (scanning, camera busy).  Only the start under way skips the
+        question: a start the controller refuses (dark capture, a bin change ...) keeps the result
+        protected, and closing the window still asks.
+        """
+        button = self.viewer.start_btn
+        if not button.isEnabled():
+            return
+        self._discard_without_asking = True
+        try:
+            button.click()                  # direct connection: start_scan runs inside this call
+        finally:
+            self._discard_without_asking = False
+
     def confirm_discard_result(self, action: str) -> bool:
         """Ask before ``action`` drops a never-exported result: Save / Discard / Cancel.
 
         Returns True to go on (nothing unsaved, or Discard).  Save opens the cube with its
         export dialog (``save_result_requested``) and returns False like Cancel: the action
-        waits until the user has exported and tries again.
+        waits until the user has exported and tries again.  During :meth:`start_scan_discarding`
+        (F6) the answer is Discard without the question.
         """
         if not self.has_unsaved_result():
+            return True
+        if self._discard_without_asking:
+            logger.info("%s: unsaved last scan discarded without asking (F6)", action)
+            self._result_at_risk = False
             return True
         held = self._pending_cube if self._pending_cube is not None else self._pending_calibrated
         shape = "x".join(str(n) for n in held.shape)
@@ -1465,7 +1509,8 @@ class ScanWindow(QWidget):
         self.start_scan_btn.setVisible(not scanning)
         self.stop_scan_btn.setVisible(scanning)
         self.scan_progress.setVisible(scanning)
-        self.scan_action_hint.setText("Esc stops the scan" if scanning else "F5 starts the scan")
+        self.scan_action_hint.setText("Esc stops the scan" if scanning
+                                      else "F5 starts the scan · F6 without the save check")
         self._refresh_scan_progress()
 
     # ── settings column: Ready to scan? and the scan progress ─────

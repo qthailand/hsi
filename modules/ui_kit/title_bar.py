@@ -7,16 +7,19 @@ Threading:
     GUI thread only.  Needs the ``qtawesome`` package for the hover icons.
 
 Example:
-    >>> bar = IOSTitleBar(main_window, title="My App")       # doctest: +SKIP
+    >>> bar = IOSTitleBar(main_window, title="My App", logo="assets/logo.png")  # doctest: +SKIP
     >>> main_window.setMenuWidget(bar)                       # doctest: +SKIP
     >>> bar.inject_menubar(main_window.menuBar())            # doctest: +SKIP
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt5.QtCore import Qt, QPoint
-from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
+    QApplication,
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
@@ -34,6 +37,30 @@ _BG_MENU = "#252525"
 _BORDER = "#3a3a3a"
 _TEXT = "#cccccc"
 _TEXT_DIM = "#888888"
+
+LOGO_HEIGHT = 20        # logical px inside the white chip (the 36 px title row with its padding)
+
+
+def logo_label(path, height: int = LOGO_HEIGHT) -> QLabel | None:
+    """A logo scaled to ``height`` on a white chip (sharp at the screen's pixel ratio); None without the file.
+
+    The chip is white in any theme: partner logos are drawn for a light ground.
+    """
+    pixmap = QPixmap(str(path)) if path else QPixmap()
+    if pixmap.isNull():
+        return None
+    app = QApplication.instance()
+    ratio = max(1.0, app.devicePixelRatio()) if app is not None else 1.0
+    pixmap = pixmap.scaledToHeight(round(height * ratio), Qt.SmoothTransformation)
+    pixmap.setDevicePixelRatio(ratio)
+    label = QLabel()
+    label.setObjectName("partnerLogo")
+    label.setPixmap(pixmap)
+    label.setAlignment(Qt.AlignCenter)
+    label.setStyleSheet("QLabel#partnerLogo { background-color: #FFFFFF; border-radius: 6px; padding: 3px 8px; }")
+    label.setAccessibleName(Path(str(path)).stem)
+    label.setFixedSize(label.sizeHint())          # the chip hugs the logo, not the row's height
+    return label
 
 
 class TrafficLightButton(QPushButton):
@@ -96,7 +123,7 @@ class TrafficLightButton(QPushButton):
 class IOSTitleBar(QWidget):
     """Two-row title bar: traffic lights + title (row 1), menu bar (row 2).
 
-    Row 1 (title_row):  three round buttons and a centred title
+    Row 1 (title_row):  three round buttons, a centred title and, at the right end, an optional logo
     Row 2 (menu_row):   host menu bar, see :meth:`inject_menubar`
 
     The bar controls ``window``: the red button closes it, yellow minimises,
@@ -112,11 +139,14 @@ class IOSTitleBar(QWidget):
         window: The top-level widget this bar closes/minimises/maximises/moves.
             Required, so this class is not in the package ``__widgets__``.
         title: Text shown in the centre of row 1.
+        logo: Optional image file shown at the right end of row 1 on a white chip; left out
+            when the file is missing.
         parent: Optional parent widget.
 
     Attributes:
         btn_close, btn_minimize, btn_maximize: The three ``TrafficLightButton``.
         title_label: ``QLabel`` with the title; use ``setText`` to change it.
+        logo: The logo ``QLabel``, or ``None`` without one.
     """
 
     _BTN_BOX_WIDTH = 62  # 3 buttons × 14 + 2 gaps × 8 + padding
@@ -125,6 +155,7 @@ class IOSTitleBar(QWidget):
         self,
         window: QWidget,
         title: str = "HSI System",
+        logo=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -182,10 +213,20 @@ class IOSTitleBar(QWidget):
             f"font-family: 'Segoe UI', sans-serif; background: transparent;"
         )
 
-        # Right placeholder for symmetry
+        # Right end: the logo, or an empty box; both sides get the same width so the title stays centred
+        self.logo = logo_label(logo)
         right_spacer = QWidget()
-        right_spacer.setFixedWidth(self._BTN_BOX_WIDTH)
         right_spacer.setStyleSheet("background: transparent;")
+        right_layout = QHBoxLayout(right_spacer)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addStretch()
+        side = self._BTN_BOX_WIDTH
+        if self.logo is not None:
+            right_layout.addWidget(self.logo, 0, Qt.AlignVCenter)
+            side = max(side, self.logo.sizeHint().width())
+        right_spacer.setFixedWidth(side)
+        btn_box.setFixedWidth(side)
+        btn_box_layout.addStretch()
 
         row_layout.addWidget(btn_box)
         row_layout.addStretch()

@@ -380,7 +380,8 @@ class MainWindow(QMainWindow):
         )
 
         self.mdi.addSubWindow(sub)
-        sub.setWindowIcon(self.make_icon("#ef5350"))   # แดง
+        app_icon = QApplication.instance().windowIcon()      # the NARIT / PSU icon (main.py), else red
+        sub.setWindowIcon(app_icon if not app_icon.isNull() else self.make_icon("#ef5350"))
         sub.showMaximized()
 
         self.scan_window = scan
