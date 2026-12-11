@@ -16,7 +16,8 @@ touched.
 * :class:`LevelEvidence` - the level frames are checked against (from a verified saturation
   profile), or why there is none;
 * :class:`SaturationRecord` - one recorded frame, compact; :func:`scan_status` /
-  :func:`scan_summary` - ``checked`` / ``partial`` / ``not_checked`` of a recording.
+  :func:`scan_summary` - ``checked`` / ``partial`` / ``not_checked`` of a recording;
+  :func:`scan_clipped_map` - its clipped pixels as a ``(lines, rows)`` image mask.
 
 Data conventions:
     Raw frames ``(slit rows, spectral columns)`` in sensor orientation; corrected masks in the
@@ -38,12 +39,12 @@ from .core import (NEAR_RATIO, POLICY, TAPS, FrameSaturation, GeometryMask, RawS
                    tap_support, tap_weights, unpack_mask)
 from .count import RawCounter, count_saturated, near_threshold
 from .record import (STATUS_CHECKED, STATUS_NOT_CHECKED, STATUS_PARTIAL, LevelEvidence, SaturationRecord,
-                     scan_status, scan_summary)
+                     scan_clipped_map, scan_status, scan_summary)
 
 __all__ = ["NEAR_RATIO", "POLICY", "TAPS", "RawSaturation", "FrameSaturation", "GeometryMask",
            "RawCounter", "count_saturated", "near_threshold",
            "SaturationPropagator", "detect_raw", "hot_pixel_mask", "bin_masks", "crop_rows",
            "tap_weights", "tap_support", "pack_mask", "unpack_mask",
            "STATUS_CHECKED", "STATUS_PARTIAL", "STATUS_NOT_CHECKED", "LevelEvidence",
-           "SaturationRecord", "scan_status", "scan_summary"]
+           "SaturationRecord", "scan_clipped_map", "scan_status", "scan_summary"]
 __requires__ = ("preprocessing",)      # its prepare_maps: the same fixed-point maps as the intensities

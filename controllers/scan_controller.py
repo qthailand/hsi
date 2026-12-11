@@ -2211,7 +2211,34 @@ class ScanController:
         if not self.enable_cube_preview:
             return
         wl = self.current_wavelengths
-        self.win.cube_preview.set_frame_source(frames, wl.copy() if wl is not None else None, shift)
+        preview = self.win.cube_preview
+        preview.set_saturation_mask(None)       # a layer belongs to one finished scan only
+        preview.set_frame_source(frames, wl.copy() if wl is not None else None, shift)
+
+    def _offer_saturation_mask(self, frames):
+        """Give the cube preview the finished scan's clipped pixels ("Show Mask"), line for line
+        with ``frames`` (the cube's own list it now shows); nothing when no line clipped."""
+        if not self.enable_cube_preview or not frames:
+            return
+        records = (self.last_scan_saturation or {}).get("records") or []
+        if len(records) != len(frames):
+            return                              # never pair a record with another line
+        from modules.saturation_mask import scan_clipped_map
+        try:
+            rows = int(np.shape(frames[0])[0])
+            mask, unchecked = scan_clipped_map(records, rows)
+        except Exception:
+            logger.exception("Saturation mask unavailable")
+            return
+        if not mask.any():
+            return
+        lines = int(np.count_nonzero(mask.any(axis=1)))
+        pixels = int(np.count_nonzero(mask))
+        tip = ("Clipped pixels of this scan in red (any band)\n"
+               f"{pixels:,} px ({100.0 * pixels / mask.size:.2f} %) on {lines:,} of {len(frames):,} lines")
+        if unchecked:
+            tip += f"\n{unchecked:,} lines not checked (no mask there)"
+        self.win.cube_preview.set_saturation_mask(mask, tip)
 
     def finish_scan(self):
         """Finalise a scan sequence and build the pushbroom cube.
@@ -2310,6 +2337,7 @@ class ScanController:
 
         # The preview now shows the cube's own (trimmed) list; points and bands stay.
         self._show_in_cube_preview(images, shift)
+        self._offer_saturation_mask(images)
         if units_changed:
             self._clear_preview_spectra()       # they were sampled from reflectance
 

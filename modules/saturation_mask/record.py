@@ -171,6 +171,43 @@ class SaturationRecord:
                                self.near_ratio, self.policy)
 
 
+    def clipped_rows(self) -> np.ndarray:
+        """``bool`` ``(rows,)``: slit rows of this line with any band affected by a clipped raw
+        pixel (read from the record, no full mask is rebuilt)."""
+        rows, bands = self.shape
+        out = np.zeros(rows, dtype=bool)
+        if self.clipped_at is None or not self.any_near():
+            return out
+        if self.near_index is not None:
+            at = self.near_index.astype(np.intp)
+        else:
+            at = np.flatnonzero(unpack_mask(self.near_packed, self.shape))
+        here = np.unpackbits(self.clipped_at, count=at.size, bitorder="little").astype(bool)
+        out[at[here] // bands] = True
+        return out
+
+
+def scan_clipped_map(records: Sequence[Optional[SaturationRecord]], rows: int):
+    """A recording's clipped pixels as an image mask: one column per line, any band.
+
+    Args:
+        records: One entry per recorded line, in order (``None`` = that line was not checked).
+        rows: Slit rows of the recorded lines; a record of another height is taken as not checked.
+
+    Returns:
+        ``(mask, unchecked)``: ``bool`` ``(lines, rows)`` (``True`` = some band of that pixel
+        averaged in a clipped raw pixel) and the number of lines not checked.
+    """
+    mask = np.zeros((len(records), int(rows)), dtype=bool)
+    unchecked = 0
+    for i, record in enumerate(records):
+        if record is None or record.shape[0] != rows:
+            unchecked += 1
+        elif record.any_clipped():
+            mask[i] = record.clipped_rows()
+    return mask, unchecked
+
+
 def scan_status(records: Sequence[Optional[SaturationRecord]]) -> str:
     """``checked`` when every frame has a record, ``not_checked`` when none has (or there are
     no frames), else ``partial`` (``None`` entries are the frames not checked)."""

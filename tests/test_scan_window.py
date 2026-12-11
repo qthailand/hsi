@@ -388,7 +388,7 @@ def test_controller_points_the_preview_at_the_recording_then_the_cube():
     c.enable_cube_preview, c.current_wavelengths = True, None
     shown = []
     c.win.cube_preview = SimpleNamespace(set_frame_source=lambda frames, wl, shift: shown.append((frames, shift)),
-                                         set_saturation_mask=lambda mask: None)
+                                         set_saturation_mask=lambda mask, tip='': None)
     live = [frame(i) for i in range(6)]
     c.preview_thread.live_recorded_frames = lambda: live
     c.state = c.SCANNING

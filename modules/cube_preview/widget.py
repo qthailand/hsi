@@ -83,6 +83,9 @@ _RADIUS = 2
 SHAPE_OVERLAY_COLOR = QColor("#ffd600")
 SHAPE_OUTLIER_COLOR = QColor("#ff9100")     # target left out of the W/H summary
 SHAPE_SELECTED_COLOR = QColor("#00e5ff")    # target selected in the result table
+#: Colour of clipped pixels in the "Show Mask" layer, and how much of it covers the image (0..1).
+SATURATION_MASK_RGB = (255, 23, 68)
+SATURATION_MASK_ALPHA = 0.75
 TAB20_HEX: list[str] = []
 TAB20_QCOLORS: list[QColor] = []
 
@@ -413,7 +416,8 @@ class RealtimeCubePreviewWidget(QWidget):
         |  CenteredPixmapLabel (RGB)    | Check Circle |
         |     o (x,y) dot markers       | Check Square |
         |     numbered yellow outlines  | Clear        |
-        |     (one per target)          | summary      |
+        |     (one per target)          | [Show Mask]  |
+        |                               | summary      |
         |                               | # W/H Score  |
         |                               | Copy         |
         +-------------------------------+--------------+
@@ -439,7 +443,9 @@ class RealtimeCubePreviewWidget(QWidget):
     W/H used to calibrate the stage speed (new speed = speed x W/H).  With several targets
     W/H is their mean (``shape_check.summarize_aspects``; targets far from the others are
     drawn orange and left out), a table lists each target (selecting a row highlights it)
-    and "Copy" puts the results on the clipboard; "Clear" removes them.
+    and "Copy" puts the results on the clipboard; "Clear" removes them.  After a scan with clipped
+    pixels (Track Saturation), "Show Mask" tints them red over the image
+    (:meth:`set_saturation_mask`); it is not there when nothing clipped.
 
     Args:
         rgb_target_wavelengths: ``(R, G, B)`` target wavelengths in nm, default
@@ -482,7 +488,7 @@ class RealtimeCubePreviewWidget(QWidget):
         self._source_wavelengths: np.ndarray | None = None
 
         self._spectrum_history: list[tuple[int, int, np.ndarray]] = []
-        self._saturation_mask: np.ndarray | None = None  # ★ (n_frames, H)
+        self._saturation_mask: np.ndarray | None = None  # (lines, slit rows), True = clipped
 
         import pyqtgraph as pg
         self._pg = pg
@@ -536,6 +542,14 @@ class RealtimeCubePreviewWidget(QWidget):
         self._btn_copy_shape.setToolTip("Copy the per-target results and the summary (tab separated)")
         self._btn_copy_shape.clicked.connect(self._copy_shape_results)
         self._btn_copy_shape.setEnabled(False)
+        # saturation layer of the finished scan: shown only when the scan has clipped pixels
+        self._btn_show_mask = QPushButton("Show Mask")
+        self._btn_show_mask.setCheckable(True)
+        self._btn_show_mask.setStyleSheet(
+            "QPushButton { color: #ff5252; border: 1px solid #ff5252; }"
+            "QPushButton:checked { color: #ffffff; background: #c62828; border: 1px solid #ff5252; }")
+        self._btn_show_mask.toggled.connect(self._on_show_mask_toggled)
+        self._btn_show_mask.setVisible(False)
         self._shape_results: list = []
         self._shape_summary = None
         self._shape_kind = ""
@@ -543,7 +557,8 @@ class RealtimeCubePreviewWidget(QWidget):
         shape_col = QVBoxLayout()
         shape_col.setContentsMargins(0, 0, 0, 0)
         shape_col.setSpacing(4)
-        for btn in (self._btn_check_circle, self._btn_check_square, self._btn_clear_shape):
+        for btn in (self._btn_check_circle, self._btn_check_square, self._btn_clear_shape,
+                    self._btn_show_mask):
             btn.setFixedHeight(24)
             shape_col.addWidget(btn)
         shape_col.addWidget(self.shape_label)
@@ -666,7 +681,7 @@ class RealtimeCubePreviewWidget(QWidget):
         self._source = None
         self._source_wavelengths = None
         self._spectrum_history.clear()
-        self._saturation_mask = None  # ★
+        self.set_saturation_mask(None)
         self.frame_label.setText("Frames: 0")
         self.pixel_label.setText("Click image for spectrum")
         self.spec_plot.clear()
@@ -928,47 +943,65 @@ class RealtimeCubePreviewWidget(QWidget):
         self._stretched_rgb8 = stretched
         self._display_rgb(stretched)
 
-    def set_saturation_mask(self, mask: np.ndarray | None):
-        """Overlay saturated pixels in white on the preview.
+    def set_saturation_mask(self, mask: np.ndarray | None, tooltip: str = ""):
+        """Offer a finished scan's clipped pixels as a layer over the preview ("Show Mask").
+
+        The button appears only when ``mask`` has a clipped pixel; the layer is drawn while it is
+        pressed (it starts released). A new scan (:meth:`reset`, or ``mask=None``) removes both.
 
         Args:
-            mask: Boolean array ``(n_frames, slit_rows)``, ``True`` = saturated, or
-                ``None`` to remove the overlay.  Only used when its slit-row count
-                equals the image height.
+            mask: ``bool`` ``(lines, slit_rows)`` - line *i* is image column *i*; ``True`` = some
+                band of that pixel averaged in a clipped raw pixel. ``None``: no layer. Drawn only
+                when its slit-row count equals the image height.
+            tooltip: The button's tooltip (counts, what the mask covers).
         """
-        self._saturation_mask = mask
-        if mask is not None:
-            logger.info(
-                "Saturation mask: shape=%s dtype=%s any=%s count=%d",
-                mask.shape, mask.dtype, mask.any(), np.count_nonzero(mask),
-            )
-        else:
-            logger.info("Saturation mask: None")
-        if self._raw_rgb8 is not None:
-            logger.info(
-                "RGB image: shape=%s", self._raw_rgb8.shape,
-            )
-            self._on_stretch_changed(
-                self._stretch_slider.low, self._stretch_slider.high,
-            )
+        mask = None if mask is None else np.asarray(mask, dtype=bool)
+        offer = mask is not None and mask.ndim == 2 and bool(mask.any())
+        self._saturation_mask = mask if offer else None
+        self._btn_show_mask.blockSignals(True)
+        self._btn_show_mask.setChecked(False)
+        self._btn_show_mask.blockSignals(False)
+        self._btn_show_mask.setToolTip(tooltip if offer else "")
+        self._btn_show_mask.setVisible(offer)
+        self._redisplay()
+
+    @property
+    def saturation_mask_shown(self) -> bool:
+        """Whether the "Show Mask" layer is drawn now."""
+        return self._saturation_mask is not None and self._btn_show_mask.isChecked()
+
+    def _on_show_mask_toggled(self, checked: bool):
+        self._btn_show_mask.setText("Hide Mask" if checked else "Show Mask")
+        self._redisplay()
+
+    def _redisplay(self):
+        if self._stretched_rgb8 is not None:
+            self._display_rgb(self._stretched_rgb8)
+
+    def _overlay_mask(self, rgb8: np.ndarray) -> np.ndarray:
+        """``rgb8`` with the clipped pixels tinted (a copy), or ``rgb8`` itself when not shown."""
+        if not self.saturation_mask_shown:
+            return rgb8
+        h, w = rgb8.shape[:2]
+        mask = self._saturation_mask.T            # (slit rows, lines) like the image
+        if mask.shape[0] != h:
+            return rgb8
+        cols = min(w, mask.shape[1])
+        hit = np.zeros((h, w), dtype=bool)
+        hit[:, :cols] = mask[:, :cols]
+        if not hit.any():
+            return rgb8
+        out = rgb8.copy()
+        tint = np.array(SATURATION_MASK_RGB, dtype=np.float32) * SATURATION_MASK_ALPHA
+        out[hit, :3] = (out[hit, :3].astype(np.float32) * (1.0 - SATURATION_MASK_ALPHA) + tint).astype(np.uint8)
+        return out
 
     def _display_rgb(self, rgb8: np.ndarray):
-        display = rgb8
-
-        # ★ saturation overlay — white (clipped = no data)
-        if self._saturation_mask is not None:
-            h, w = rgb8.shape[:2]
-            mask_t = self._saturation_mask.T  # (552, N)
-            sh, sw = mask_t.shape
-            if sh == h and sw >= w:
-                display = rgb8.copy()
-                mask_2d = mask_t[:, :w]  # (h, w)
-                display[mask_2d] = 255   # ★ ขาวโพลนทุก channel
-
+        display = self._overlay_mask(rgb8)
         h, w, ch = display.shape
         fmt = QImage.Format_RGB888 if ch == 3 else QImage.Format_RGBA8888
         bytes_per_line = ch * w
-        qimg = QImage(display.data, w, h, bytes_per_line, fmt).copy()
+        qimg = QImage(np.ascontiguousarray(display).data, w, h, bytes_per_line, fmt).copy()
         pixmap = QPixmap.fromImage(qimg)
         self.image_label.setPixmapScaled(pixmap)
 
