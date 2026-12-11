@@ -491,3 +491,62 @@ def test_cost_label_shows_overhead_and_load_apart_and_marks_an_estimated_period(
     assert label.text() == "not checked" and label.toolTip() == "assumed level"
     controls.set_saturation_tracking(False)
     assert label.isHidden()
+
+
+def _record_reference(frame, width):
+    """``SaturationRecord.from_frame`` as it was written with NumPy (flatnonzero + gathers)."""
+    from modules.saturation_mask.core import pack_mask
+    near = np.ascontiguousarray(frame.near_saturation_mask)
+    shape = near.shape
+    at = np.flatnonzero(near)
+    if at.size == 0:
+        return None
+    width = np.asarray(width)
+    count_type = np.uint8 if int(width.max(initial=0)) <= 255 else np.uint16
+    w = width[at % shape[1]].astype(np.float64)
+
+    def counts(fraction):
+        return np.rint(np.ascontiguousarray(fraction).ravel()[at] * w).astype(count_type)
+
+    cells = shape[0] * shape[1]
+    if at.size * 4 < (cells + 7) // 8:
+        near_index, near_packed = at.astype(np.uint32), None
+    else:
+        near_index, near_packed = None, pack_mask(near)[0]
+    clipped_here = np.ascontiguousarray(frame.clipped_mask).ravel()[at]
+    if clipped_here.any():
+        clipped_at, clipped_count = np.packbits(clipped_here, bitorder="little"), counts(frame.affected_fraction)
+    else:
+        clipped_at = clipped_count = None
+    return near_index, near_packed, clipped_at, counts(frame.near_affected_fraction), clipped_count
+
+
+@pytest.mark.parametrize("share", [0.0, 0.001, 0.05, 0.6, 1.0])
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("clipped_share", [0.0, 0.5, 1.0])
+def test_record_pack_is_the_numpy_pack(share, wide, clipped_share):
+    """The one-pass pack kernel stores exactly what the NumPy version stored (sparse and dense
+    forms, uint8 and uint16 counts, with and without clipped cells)."""
+    from modules.saturation_mask import FrameSaturation, SaturationRecord
+    rng = np.random.default_rng(int(share * 1000) + 7 * wide + int(clipped_share * 10))
+    rows, bands = 40, 23
+    width = rng.integers(1, 600 if wide else 200, bands)
+    near = rng.random((rows, bands)) < share
+    clipped = near & (rng.random((rows, bands)) < clipped_share)
+    near_fraction = np.where(near, rng.integers(1, width + 1, (rows, bands)) / width, 0).astype(np.float32)
+    clip_fraction = np.where(clipped, np.minimum(near_fraction, rng.integers(1, width + 1, (rows, bands)) / width),
+                             0).astype(np.float32)
+    frame = FrameSaturation(clipped, near, clip_fraction, near_fraction, 0.01 if clipped.any() else 0.0,
+                            0.02 if near.any() else 0.0, 4095, 0.98)
+    record = SaturationRecord.from_frame(frame, width)
+    want = _record_reference(frame, width)
+    if want is None:
+        assert not record.any_near() and record.near_count is None
+        return
+    for name, value in zip(("near_index", "near_packed", "clipped_at", "near_count", "clipped_count"), want):
+        got = getattr(record, name)
+        assert (got is None) == (value is None), name
+        if value is not None:
+            assert got.dtype == value.dtype and np.array_equal(got, value), name
+    back = record.to_frame(width)
+    assert np.array_equal(back.near_saturation_mask, near) and np.array_equal(back.clipped_mask, clipped)

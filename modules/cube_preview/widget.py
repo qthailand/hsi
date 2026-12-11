@@ -547,7 +547,8 @@ class RealtimeCubePreviewWidget(QWidget):
         self._btn_show_mask.setCheckable(True)
         self._btn_show_mask.setStyleSheet(
             "QPushButton { color: #ff5252; border: 1px solid #ff5252; }"
-            "QPushButton:checked { color: #ffffff; background: #c62828; border: 1px solid #ff5252; }")
+            "QPushButton:checked { color: #ffffff; background: #c62828; border: 1px solid #ff5252; }"
+            "QPushButton:disabled { color: #8a8a8a; border: 1px dashed #6a6a6a; background: transparent; }")
         self._btn_show_mask.toggled.connect(self._on_show_mask_toggled)
         self._btn_show_mask.setVisible(False)
         self._shape_results: list = []
@@ -958,12 +959,26 @@ class RealtimeCubePreviewWidget(QWidget):
         mask = None if mask is None else np.asarray(mask, dtype=bool)
         offer = mask is not None and mask.ndim == 2 and bool(mask.any())
         self._saturation_mask = mask if offer else None
-        self._btn_show_mask.blockSignals(True)
-        self._btn_show_mask.setChecked(False)
-        self._btn_show_mask.blockSignals(False)
-        self._btn_show_mask.setToolTip(tooltip if offer else "")
-        self._btn_show_mask.setVisible(offer)
+        self._set_mask_button(offer, offer, "Show Mask", tooltip if offer else "")
         self._redisplay()
+
+    def set_saturation_not_checked(self, tooltip: str):
+        """The finished scan could not be checked for clipping (no mask is possible): a greyed
+        "Mask: not checked" button whose ``tooltip`` says why - never the same as "nothing clipped",
+        which shows no button. Removed like the layer (:meth:`set_saturation_mask` ``None``)."""
+        self._saturation_mask = None
+        self._set_mask_button(True, False, "Mask: not checked", tooltip)
+        self._redisplay()
+
+    def _set_mask_button(self, visible: bool, enabled: bool, text: str, tooltip: str):
+        button = self._btn_show_mask
+        button.blockSignals(True)
+        button.setChecked(False)
+        button.blockSignals(False)
+        button.setText(text)
+        button.setEnabled(enabled)
+        button.setToolTip(tooltip)
+        button.setVisible(visible)
 
     @property
     def saturation_mask_shown(self) -> bool:

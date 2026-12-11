@@ -404,3 +404,122 @@ def test_pack_and_unpack_round_trip():
     packed, shape = pack_mask(mask)
     assert packed.dtype == np.uint8 and packed.size == (mask.size + 7) // 8
     assert np.array_equal(unpack_mask(packed, shape), mask)
+
+
+@pytest.mark.parametrize("interp", (None,) + INTERPS)
+@pytest.mark.parametrize("inverted", [False, True])
+@pytest.mark.parametrize("keystone", [False, True])
+@pytest.mark.parametrize("hot_on", [False, True])
+def test_fast_levels_path_equals_the_stage_by_stage_masks(interp, inverted, keystone, hot_on):
+    """The live path (both masks as uint8 levels, numba, empty rows skipped) gives the same masks,
+    fractions and raw shares as the bool-mask stages, near-only pixels and hot pixels included."""
+    if interp is None and keystone:
+        pytest.skip("no model: no keystone")
+    cal = model(interp, keystone) if interp else None
+    ref = reference_of(processor())
+    b = binner()
+    rng = np.random.default_rng(5)
+    raw = _frame(rng, clipped=[(4, 6), (9, 21), (13, 2), (17, 39), (0, 1), (3, 3), (8, 20)])
+    raw[[2, 9, 15], [30, 22, 0]] = 4050                          # near only (>= 0.98 * 4095)
+    raw[11, :] = 4095                                            # a whole clipped row
+    slow = SaturationPropagator()
+    slow.fast = False
+    for crop in ((0, 0), (2, 1)):
+        a = slow.frame(raw, 4095, ref, hot_on, cal, inverted, b, row_crop=crop)
+        f = SaturationPropagator().frame(raw, 4095, ref, hot_on, cal, inverted, b, row_crop=crop,
+                                         counts=(int((raw >= 4095).sum()), int((raw >= 0.98 * 4095).sum())))
+        for name in ("clipped_mask", "near_saturation_mask", "affected_fraction", "near_affected_fraction"):
+            assert np.array_equal(getattr(a, name), getattr(f, name)), name
+        assert (a.raw_clipped_fraction, a.raw_near_fraction) == (f.raw_clipped_fraction, f.raw_near_fraction)
+        assert f.near_affected_fraction.sum() >= f.affected_fraction.sum() > 0
+
+
+def test_levels_results_are_not_overwritten_by_the_next_frame():
+    """The levels pass reuses its work buffers: a returned frame must not change afterwards."""
+    cal, ref, b = model("cubic", True), reference_of(processor()), binner()
+    rng = np.random.default_rng(8)
+    first_raw = _frame(rng, clipped=[(4, 6), (9, 21)])
+    second_raw = _frame(rng, clipped=[(14, 30)])
+    second_raw[2, :] = 4095
+    prop = SaturationPropagator()
+    prop.device = "cpu"
+
+    def run(raw):
+        return prop.frame(raw, 4095, ref, True, cal, True, b,
+                          counts=(int((raw >= 4095).sum()), int((raw >= 0.98 * 4095).sum())))
+
+    first = run(first_raw)
+    kept = {n: getattr(first, n).copy() for n in ("clipped_mask", "near_saturation_mask", "affected_fraction")}
+    run(second_raw)
+    for name, value in kept.items():
+        assert np.array_equal(getattr(first, name), value), name
+
+
+class _CpuAsGpu:
+    """Stands in for ``gpu.GpuLevels`` without CuPy: the CPU levels pass, optionally broken."""
+
+    broken = False
+    made = 0
+
+    def __init__(self, geometry):
+        type(self).made += 1
+        self.geometry = geometry
+        self.cpu = SaturationPropagator()
+        self.cpu.device = "cpu"
+        self.frames = 0
+
+    def frame(self, raw, threshold, level, hot, enabled, bins, top, out_rows):
+        self.frames += 1
+        out = self.cpu._cpu_levels(raw, threshold, level, hot, enabled, self.geometry, bins, top, out_rows)
+        clip_any, near_any, clip_fraction, near_fraction = (np.array(v) for v in out[:4])
+        if self.broken:
+            near_fraction[near_any] = 0.5
+        return clip_any, near_any, clip_fraction, near_fraction
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_gpu_is_used_only_after_it_matches_the_cpu(monkeypatch, broken):
+    """``device='auto'``: the GPU mask must give the CPU's arrays on a check frame first; one that
+    differs is dropped for good and the CPU result is returned (the same as ``device='cpu'``)."""
+    import modules.saturation_mask.gpu as gpu
+    fake = type("Fake", (_CpuAsGpu,), {"broken": broken, "made": 0})
+    monkeypatch.setattr(gpu, "GpuLevels", fake)
+    cal, ref, b = model("cubic", True), reference_of(processor()), binner()
+    raw = _frame(np.random.default_rng(9), clipped=[(4, 6), (9, 21), (13, 2)])
+    counts = (int((raw >= 4095).sum()), int((raw >= 0.98 * 4095).sum()))
+    cpu = SaturationPropagator()
+    cpu.device = "cpu"
+    want = cpu.frame(raw, 4095, ref, True, cal, False, b, row_crop=(2, 1), counts=counts)
+    auto = SaturationPropagator()
+    for _ in range(3):
+        got = auto.frame(raw, 4095, ref, True, cal, False, b, row_crop=(2, 1), counts=counts)
+        for name in ("clipped_mask", "near_saturation_mask", "affected_fraction", "near_affected_fraction"):
+            assert np.array_equal(getattr(want, name), getattr(got, name)), name
+    assert fake.made == 1
+    if broken:
+        assert not auto.on_gpu and "differs from the CPU" in auto.gpu_reason
+    else:
+        assert auto.on_gpu and auto.gpu_reason == "" and auto._gpu.frames == 1 + 3   # the check + 3 frames
+    # frames without counts, and models without tap windows, stay on the CPU
+    other = SaturationPropagator()
+    other.frame(raw, 4095, ref, True, cal, False, b)
+    other.frame(raw, 4095, ref, True, None, True, b, counts=counts)
+    assert fake.made == 1 and not other.on_gpu
+
+
+def test_without_cupy_the_cpu_is_used_and_the_reason_kept(monkeypatch):
+    import modules.saturation_mask.gpu as gpu
+
+    def missing(_geometry):
+        raise ImportError("No module named 'cupy'")
+
+    monkeypatch.setattr(gpu, "GpuLevels", missing)
+    cal, b = model("linear", False), binner()
+    raw = _frame(np.random.default_rng(10), clipped=[(4, 6)])
+    prop = SaturationPropagator()
+    result = prop.frame(raw, 4095, None, False, cal, False, b, counts=(1, 1))
+    assert result.clipped_mask.any() and not prop.on_gpu and "cupy" in prop.gpu_reason
+    strict = SaturationPropagator()
+    strict.device = "gpu"
+    with pytest.raises(ImportError):
+        strict.frame(raw, 4095, None, False, cal, False, b, counts=(1, 1))

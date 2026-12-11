@@ -2217,28 +2217,60 @@ class ScanController:
 
     def _offer_saturation_mask(self, frames):
         """Give the cube preview the finished scan's clipped pixels ("Show Mask"), line for line
-        with ``frames`` (the cube's own list it now shows); nothing when no line clipped."""
+        with ``frames`` (the cube's own list it now shows).
+
+        Clipped lines: the button. Every line checked, none clipped: no button. Lines not checked
+        and none clipped among the others: a greyed "Mask: not checked" with the reason (no
+        verified saturation profile, ...), never taken for "nothing clipped". Tracking off: no
+        button. Each outcome is logged (one line per scan).
+        """
         if not self.enable_cube_preview or not frames:
             return
-        records = (self.last_scan_saturation or {}).get("records") or []
-        if len(records) != len(frames):
-            return                              # never pair a record with another line
+        saturation = self.last_scan_saturation
+        if saturation is None:
+            return                              # this acquisition thread does not track
+        cost = saturation.get("cost") or {}
+        if cost.get("tracking") is False:
+            logger.info("Show Mask: Track Saturation was off for this scan")
+            return
+        records = saturation.get("records") or []
+        preview = self.win.cube_preview
+        total = len(frames)
+        if len(records) != total:               # never pair a record with another line
+            reason = f"{len(records)} saturation records for {total} lines"
+            logger.warning("Show Mask: scan not checked - %s", reason)
+            preview.set_saturation_not_checked(f"This scan was not checked for clipping\n{reason}")
+            return
         from modules.saturation_mask import scan_clipped_map
         try:
             rows = int(np.shape(frames[0])[0])
             mask, unchecked = scan_clipped_map(records, rows)
-        except Exception:
+        except Exception as exc:
             logger.exception("Saturation mask unavailable")
+            preview.set_saturation_not_checked(f"This scan was not checked for clipping\n{exc}")
             return
-        if not mask.any():
+        if mask.any():
+            lines = int(np.count_nonzero(mask.any(axis=1)))
+            pixels = int(np.count_nonzero(mask))
+            tip = ("Clipped pixels of this scan in red (any band)\n"
+                   f"{pixels:,} px ({100.0 * pixels / mask.size:.2f} %) on {lines:,} of {total:,} lines")
+            if unchecked:
+                tip += f"\n{unchecked:,} lines not checked (no mask there)"
+            logger.info("Show Mask: %d px clipped on %d of %d lines (%d not checked)",
+                        pixels, lines, total, unchecked)
+            preview.set_saturation_mask(mask, tip)
             return
-        lines = int(np.count_nonzero(mask.any(axis=1)))
-        pixels = int(np.count_nonzero(mask))
-        tip = ("Clipped pixels of this scan in red (any band)\n"
-               f"{pixels:,} px ({100.0 * pixels / mask.size:.2f} %) on {lines:,} of {len(frames):,} lines")
-        if unchecked:
-            tip += f"\n{unchecked:,} lines not checked (no mask there)"
-        self.win.cube_preview.set_saturation_mask(mask, tip)
+        if not unchecked:
+            logger.info("Show Mask: no clipped pixel in %d checked lines", total)
+            return
+        reasons = cost.get("not_checked") or {}
+        reason = max(reasons, key=reasons.get) if reasons else "no saturation record for these lines"
+        logger.warning("Show Mask: %d of %d lines not checked - %s", unchecked, total, reason)
+        checked = total - unchecked
+        tip = f"{unchecked:,} of {total:,} lines not checked for clipping\n{reason}"
+        if checked:
+            tip += f"\nnone clipped in the {checked:,} lines checked"
+        preview.set_saturation_not_checked(tip)
 
     def finish_scan(self):
         """Finalise a scan sequence and build the pushbroom cube.

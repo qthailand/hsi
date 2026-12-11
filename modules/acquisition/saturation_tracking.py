@@ -299,15 +299,23 @@ class SaturationTracker:
     # ── worker ──────────────────────────────────────────────
 
     def warm_up(self) -> None:
-        """Compile / load the count kernels and start their threads before the first frame
-        (on the worker, before acquisition starts). Never raises."""
+        """Compile / load the count and mask kernels (CPU, and GPU when it may be used) and start
+        their threads before the first frame (on the worker, before acquisition starts). Never
+        raises."""
         t0 = time.perf_counter()
         try:
             self._counter.warm_up()
         except Exception:                            # noqa: BLE001 - the first frame then compiles
             logger.exception("Saturation count warm-up failed")
             return
-        logger.info("Saturation count ready in %.0f ms", (time.perf_counter() - t0) * 1000.0)
+        t1 = time.perf_counter()
+        try:
+            self._propagator.warm_up()
+        except Exception:                            # noqa: BLE001 - the first saturated frame then compiles
+            logger.exception("Saturation mask warm-up failed")
+        logger.info("Saturation count ready in %.0f ms, mask in %.0f ms%s", (t1 - t0) * 1000.0,
+                    (time.perf_counter() - t1) * 1000.0,
+                    f" (GPU not used: {self._propagator.gpu_reason})" if self._propagator.gpu_reason else "")
 
     def count(self, frame, profiler=None):
         """Basic detection of one acquired raw frame: ``(clipped, near, level)``, or ``None`` when

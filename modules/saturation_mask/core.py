@@ -29,13 +29,18 @@ and the binner the intensity pipeline uses, and writes new boolean arrays.
 from __future__ import annotations
 
 import functools
+import logging
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import cv2
+import numba
 import numpy as np
 from numba import njit, prange
+
+logger = logging.getLogger(__name__)
 
 #: Share of the full scale at and above which a raw pixel is near saturation.
 NEAR_RATIO = 0.98
@@ -93,20 +98,9 @@ def detect_raw(raw, level, near_ratio: float = NEAR_RATIO, counts=None) -> RawSa
     Raises:
         ValueError: ``raw`` is not 2-D, ``level`` is not positive or ``near_ratio`` out of range.
     """
-    raw = np.asarray(raw)
-    if raw.ndim != 2:
-        raise ValueError(f"raw frame must be 2-D, got shape {raw.shape}")
-    level = int(level)
-    near_ratio = float(near_ratio)
-    if level <= 0:
-        raise ValueError(f"saturation level must be positive, got {level}")
-    if not 0.0 < near_ratio <= 1.0:
-        raise ValueError(f"near_ratio must be in (0, 1], got {near_ratio}")
-    threshold = near_ratio * level
+    raw, level, near_ratio, threshold, counts = _checked(raw, level, near_ratio, counts)
     if counts is not None:
-        n_clipped, n_near = (int(v) for v in counts)
-        if not 0 <= n_clipped <= n_near <= raw.size:
-            raise ValueError(f"counts {counts} do not fit a frame of {raw.size} pixels")
+        n_clipped, n_near = counts
     if raw.size == 0 or (n_near == 0 if counts is not None else raw.max() < threshold):
         empty = _zeros(raw.shape, np.bool_)             # fast path: no mask built
         return RawSaturation(empty, empty, level, near_ratio, 0.0, 0.0)
@@ -125,6 +119,172 @@ def detect_raw(raw, level, near_ratio: float = NEAR_RATIO, counts=None) -> RawSa
     near.setflags(write=False)
     size = float(raw.size)
     return RawSaturation(clipped, near, level, near_ratio, n_clipped / size, n_near / size)
+
+
+def _checked(raw, level, near_ratio, counts):
+    """:func:`detect_raw`'s arguments checked: ``(raw, level, near_ratio, threshold, counts)``."""
+    raw = np.asarray(raw)
+    if raw.ndim != 2:
+        raise ValueError(f"raw frame must be 2-D, got shape {raw.shape}")
+    level = int(level)
+    near_ratio = float(near_ratio)
+    if level <= 0:
+        raise ValueError(f"saturation level must be positive, got {level}")
+    if not 0.0 < near_ratio <= 1.0:
+        raise ValueError(f"near_ratio must be in (0, 1], got {near_ratio}")
+    if counts is not None:
+        n_clipped, n_near = (int(v) for v in counts)
+        if not 0 <= n_clipped <= n_near <= raw.size:
+            raise ValueError(f"counts {counts} do not fit a frame of {raw.size} pixels")
+        counts = (n_clipped, n_near)
+    return raw, level, near_ratio, near_ratio * level, counts
+
+
+# ── levels: both masks in one uint8 image (the fast path) ────────────────
+#
+# ``clipped`` is inside ``near``, so one uint8 image holds both: 0 = neither, 1 = near only,
+# 2 = clipped. Every stage is an OR over the pixels it reads, and on these levels the OR of both
+# masks at once is the maximum (any clipped -> 2, else any near -> 1, else 0). ``row_any`` marks
+# the rows with a non-zero level, so the stages skip the (usually many) rows with nothing.
+
+@njit(cache=True, nogil=True)
+def _detect_row(row, threshold, level, out):
+    """One row of :func:`_detect_levels`: ``(clipped, near)`` pixels."""
+    n_near = 0
+    n_clip = 0
+    for c in range(row.shape[0]):
+        v = row[c]
+        if v >= threshold:
+            n_near += 1
+            if v >= level:
+                n_clip += 1
+                out[c] = 2
+            else:
+                out[c] = 1
+        else:
+            out[c] = 0
+    return n_clip, n_near
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _detect_levels(raw, threshold, level, levels, row_any, near_rows, clip_rows):
+    """Levels of a raw frame into ``levels``, the rows with any into ``row_any``; returns the
+    clipped / near pixel counts (``near_rows`` / ``clip_rows``: per-row scratch)."""
+    for r in prange(raw.shape[0]):
+        counted = _detect_row(raw[r], threshold, level, levels[r])
+        clip_rows[r] = counted[0]
+        near_rows[r] = counted[1]
+        row_any[r] = counted[1] > 0
+    return clip_rows.sum(), near_rows.sum()
+
+
+def _hot_levels(levels, row_any, hot, enabled: bool) -> None:
+    """:func:`hot_pixel_mask` on levels, in place: a hot pixel takes the highest level of its
+    valid neighbours (read before any is repaired); ``row_any`` follows."""
+    coords = getattr(hot, "_hot_coords", None) if hot is not None else None
+    if not enabled or coords is None or len(coords) == 0:
+        return
+    neighbours = np.where(hot._hot_valid, levels[hot._hot_ys, hot._hot_xs], 0)
+    values = (neighbours.max(axis=1) if neighbours.shape[1] else np.zeros(len(coords))).astype(np.uint8)
+    levels[coords[:, 0], coords[:, 1]] = values
+    row_any[coords[values > 0, 0]] = True       # a repaired pixel emptied can leave a row flagged: only slower
+
+
+@njit(cache=True, nogil=True)
+def _remap_row(levels, row_any, x0, y0, moves_x, moves_y, taps, origin, out):
+    """One output row of :func:`_remap_levels` (every pixel written); whether it has any."""
+    rows, cols = levels.shape
+    found = False
+    for c in range(out.shape[0]):
+        bx = x0[c]
+        by = y0[c]
+        sx0, nx = bx, 1
+        if moves_x[c]:
+            sx0, nx = bx - origin, taps
+        sy0, ny = by, 1
+        if moves_y[c]:
+            sy0, ny = by - origin, taps
+        best = 0
+        for j in range(ny):
+            sy = sy0 + j
+            if sy < 0 or sy >= rows or not row_any[sy]:
+                continue
+            for k in range(nx):
+                sx = sx0 + k
+                if 0 <= sx < cols:
+                    v = levels[sy, sx]
+                    if v > best:
+                        best = v
+        out[c] = best
+        if best:
+            found = True
+    return found
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _remap_levels(levels, row_any, x0, y0, moves_x, moves_y, taps, origin, row_lo, row_hi, cum, out, out_any):
+    """:meth:`GeometryMask._remap_dilated` on levels, into ``out`` / ``out_any``: each output is
+    the highest level of its source window (``taps`` wide from ``base - origin`` along an axis
+    whose fraction is non-zero, the base pixel alone along the other), outside the frame 0.
+
+    ``row_lo`` / ``row_hi``: the source rows each output row can read (empty when ``lo > hi``);
+    an output row none of whose source rows holds a level is cleared without being read
+    (``cum``: scratch of ``rows + 1``, the running count of source rows with any)."""
+    cum[0] = 0
+    for r in range(levels.shape[0]):
+        cum[r + 1] = cum[r] + (1 if row_any[r] else 0)
+    for r in prange(x0.shape[0]):
+        lo = row_lo[r]
+        hi = row_hi[r]
+        if hi < lo or cum[hi + 1] - cum[lo] == 0:
+            out[r, :] = 0
+            out_any[r] = False
+        else:
+            out_any[r] = _remap_row(levels, row_any, x0[r], y0[r], moves_x[r], moves_y[r], taps, origin, out[r])
+
+
+@njit(cache=True, nogil=True)
+def _bin_row(row, il, ir, width, near_hit, near_fraction, clip_hit, clip_fraction):
+    """One row of :func:`_bin_levels`."""
+    for k in range(il.shape[0]):
+        n_near = 0
+        n_clip = 0
+        for j in range(il[k], ir[k]):
+            v = row[j]
+            if v:
+                n_near += 1
+                if v == 2:
+                    n_clip += 1
+        if n_near:
+            near_hit[k] = True
+            near_fraction[k] = n_near / width[k]
+            if n_clip:
+                clip_hit[k] = True
+                clip_fraction[k] = n_clip / width[k]
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _bin_levels(levels, row_any, top, il, ir, width, near_hit, near_fraction, clip_hit, clip_fraction):
+    """:func:`bin_masks` of both masks from levels, for rows ``top : top + len(near_hit)`` (the
+    keystone crop), into the given all-zero outputs."""
+    for i in prange(near_hit.shape[0]):
+        r = i + top
+        if row_any[r]:
+            _bin_row(levels[r], il, ir, width, near_hit[i], near_fraction[i], clip_hit[i], clip_fraction[i])
+
+
+class _NumbaThreads:
+    """``numba.set_num_threads(n)`` for a block, restored after (the setting is thread-local)."""
+
+    def __init__(self, threads: int):
+        self.threads = threads
+
+    def __enter__(self):
+        self.previous = numba.get_num_threads()
+        numba.set_num_threads(self.threads)
+
+    def __exit__(self, *exc):
+        numba.set_num_threads(self.previous)
 
 
 # ── 2. hot-pixel repair ──────────────────────────────────────────────────
@@ -240,8 +400,19 @@ class GeometryMask:
         limit = np.iinfo(np.int16)
         self._base_map = np.clip(xy, limit.min, limit.max).astype(np.int16)   # beyond: border 0
         fx, fy = self._fractions
-        self._moves_x, self._moves_y = fx != 0, fy != 0
+        self._moves_x = np.ascontiguousarray(fx != 0)
+        self._moves_y = np.ascontiguousarray(fy != 0)
         self._any_y = bool(self._moves_y.any())
+        # Source rows each output row can read (levels: rows without a source level are skipped)
+        h = self.shape[0]
+        y0 = self._fixed[1]
+        lo = np.where(self._moves_y, y0 - origin, y0).min(axis=1)
+        hi = np.where(self._moves_y, y0 - origin + taps - 1, y0).max(axis=1)
+        lo, hi = np.clip(lo, 0, h - 1), np.clip(hi, -1, h - 1)
+        empty = (hi < 0) | (lo > hi)
+        self._row_lo = np.ascontiguousarray(np.where(empty, 1, lo), dtype=np.int64)
+        self._row_hi = np.ascontiguousarray(np.where(empty, 0, hi), dtype=np.int64)
+        self._out = self._out_any = self._cum = None    # apply_levels buffers (allocated on first use)
 
     def _nearest_sources(self):
         """The pixel every output copies (a ``CV_16SC2`` map, -1 outside), read through the
@@ -280,6 +451,56 @@ class GeometryMask:
         if self.reference_loop or not self._separable:
             return self._remap_or(mask)
         return self._remap_dilated(mask)
+
+    @property
+    def uses_taps(self) -> bool:
+        """Whether :meth:`apply_levels` reads tap windows (a smile model with a dilation-form tap
+        table): the form :meth:`tap_tables` describes and the GPU mask runs."""
+        return (self.calibration is not None and self._source is None and not self.reference_loop
+                and bool(getattr(self, "_separable", False)))
+
+    def tap_tables(self):
+        """``(x0, y0, moves_x, moves_y, taps, origin)`` of the tap-window form (:attr:`uses_taps`):
+        each output's base source pixel (int32), whether its window spans ``taps`` along x / y."""
+        taps, origin = TAPS[self.interp]
+        return self._fixed[0], self._fixed[1], self._moves_x, self._moves_y, taps, origin
+
+    def apply_levels(self, levels, row_any):
+        """:meth:`apply` of both masks at once (see ``_detect_levels``).
+
+        Args:
+            levels: ``uint8`` ``shape`` levels in sensor orientation (0 / 1 near / 2 clipped);
+                not modified.
+            row_any: ``bool (rows,)``: rows of ``levels`` that may hold a non-zero level.
+
+        Returns:
+            tuple: ``(levels, row_any)`` in the corrected frame's layout. In the tap-window form
+            these are this object's own buffers, overwritten by the next call (read them first);
+            otherwise new arrays, or ``levels`` itself when nothing moves.
+        """
+        if levels.shape != self.shape:
+            raise ValueError(f"levels {levels.shape} do not match {self.shape}")
+        if self.calibration is None:
+            if not self.inverted:
+                return levels, row_any
+            return np.ascontiguousarray(levels[::-1]), np.ascontiguousarray(row_any[::-1])
+        if self._source is not None:
+            oriented = np.ascontiguousarray(levels[::-1] if self.inverted else levels)
+            out = cv2.remap(oriented, self._source, None, cv2.INTER_NEAREST,
+                            borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            return out, out.any(axis=1)
+        if self.reference_loop or not self._separable:
+            near, clipped = self.apply(levels >= 1), self.apply(levels >= 2)
+            out = near.view(np.uint8) + clipped.view(np.uint8)
+            return out, near.any(axis=1)
+        taps, origin = TAPS[self.interp]
+        if self._out is None:
+            self._out = np.empty(self.shape, dtype=np.uint8)
+            self._out_any = np.empty(self.shape[0], dtype=np.bool_)
+            self._cum = np.empty(self.shape[0] + 1, dtype=np.int64)
+        _remap_levels(levels, row_any, self._fixed[0], self._fixed[1], self._moves_x, self._moves_y, taps, origin,
+                      self._row_lo, self._row_hi, self._cum, self._out, self._out_any)
+        return self._out, self._out_any
 
     def _remap_dilated(self, mask):
         """The OR over the taps as dilations read at each output's base pixel (see ``__init__``)."""
@@ -451,16 +672,41 @@ class SaturationPropagator:
     """Raw frame -> :class:`FrameSaturation`, with the stages of the intensity pipeline.
 
     Keeps one :class:`GeometryMask` (rebuilt when the model, the orientation or the frame shape
-    changes). One instance per processing thread.
+    changes) and its own work buffers. One instance per processing thread.
 
-    Profiling spans (``profiler.time(name)``): ``sat_detect``, ``sat_hot``, ``sat_remap``,
-    ``sat_bin``; frames with nothing near saturation stop after ``sat_detect``.
+    The levels pass (:attr:`fast`) runs on the GPU (:mod:`.gpu`, CuPy) when :attr:`device` allows
+    it, the model uses tap windows (:attr:`GeometryMask.uses_taps`) and the frame was counted
+    (``counts``); before the GPU is used for a model / binner / hot-pixel set it must give the
+    CPU's result on a check frame, else the CPU is used from then on (:attr:`gpu_reason`).
+
+    Profiling spans (``profiler.time(name)``): CPU ``sat_detect``, ``sat_hot``, ``sat_remap``,
+    ``sat_bin``; GPU ``sat_gpu`` (upload, the kernels and the download); frames with nothing
+    near saturation stop after ``sat_detect``.
     """
+
+    #: Both masks in one pass on uint8 levels; ``False``: the bool-mask stages one by one (the
+    #: reference the tests compare it with).
+    fast = True
+    #: Where the levels pass runs: ``'auto'`` (GPU when available and checked, else CPU),
+    #: ``'cpu'``, or ``'gpu'`` (as ``'auto'`` but a GPU failure is raised: tests).
+    device = "auto"
 
     def __init__(self, near_ratio: float = NEAR_RATIO):
         self.near_ratio = float(near_ratio)
         self._geometry: Optional[GeometryMask] = None
         self._geometry_key = None
+        self._buffers = None                 # (shape, levels, row_any, near_rows, clip_rows)
+        self._threads = 1
+        self._bins = None                    # (binner, il, ir, w) as int32
+        self._gpu = None                     # GpuLevels; False once the GPU is not used
+        self._gpu_checked = None             # what the last passed GPU check covered
+        #: Why the GPU is not used (empty while it is, or before it was tried).
+        self.gpu_reason = ""
+
+    @property
+    def on_gpu(self) -> bool:
+        """Whether the last frames with saturation were masked on the GPU."""
+        return bool(self._gpu) and self._gpu_checked is not None
 
     def geometry(self, calibration, inverted: bool, shape) -> GeometryMask:
         """The cached :class:`GeometryMask` for these settings (built on first use)."""
@@ -469,6 +715,35 @@ class SaturationPropagator:
             self._geometry = GeometryMask(calibration, inverted, shape)
             self._geometry_key = key
         return self._geometry
+
+    def warm_up(self, dtypes=(np.uint16, np.uint8)) -> None:
+        """Compile (or load from the caches) the CPU kernels and, unless :attr:`device` is
+        ``'cpu'``, the GPU kernels, before the first frame. Call on the processing thread."""
+        from .count import THREADS_BY_PIXELS
+        pool = sorted({min(max(1, int(t)), numba.config.NUMBA_NUM_THREADS) for _, t in THREADS_BY_PIXELS})
+        levels = np.zeros((4, 8), np.uint8)
+        row_any = np.ones(4, np.bool_)
+        scratch = np.zeros(4, np.int64)
+        for threads in pool:
+            with _NumbaThreads(threads):
+                for dtype in dtypes:
+                    _detect_levels(np.zeros((4, 8), dtype), 1.0, 2, levels, row_any, scratch, scratch.copy())
+                x0 = np.zeros((4, 8), np.int32)
+                moves = np.zeros((4, 8), np.bool_)
+                bound = np.zeros(4, np.int64)
+                _remap_levels(levels, row_any, x0, x0, moves, moves, 4, 1, bound, bound, np.zeros(5, np.int64),
+                              np.zeros((4, 8), np.uint8), np.zeros(4, np.bool_))
+                edges = np.zeros(2, np.int32)
+                hit, frac = np.zeros((4, 2), np.bool_), np.zeros((4, 2), np.float32)
+                _bin_levels(levels, row_any, 0, edges, edges, edges + 1, hit, frac, hit.copy(), frac.copy())
+        from .record import warm_up as warm_pack
+        warm_pack()
+        if self.device != "cpu":
+            try:
+                from .gpu import warm_up as warm_gpu
+                warm_gpu(dtypes)
+            except Exception as exc:                 # noqa: BLE001 - the CPU is used instead
+                self._gpu_off(exc)
 
     def corrected(self, raw_saturation: RawSaturation, hot, enabled, calibration, inverted, profiler=None):
         """``(clipped, near)`` in the corrected (unbinned, uncropped) frame's layout."""
@@ -505,12 +780,15 @@ class SaturationPropagator:
             row_crop: ``(top, bottom)`` keystone rows the binned frames lose.
             profiler: Optional object with ``time(name)``.
             counts: ``(clipped, near)`` of ``raw`` already counted against ``level`` (the basic
-                detection): passed to :func:`detect_raw`, which then does not read the frame
-                again when nothing is near saturation.
+                detection): a frame with nothing near saturation is not read again, and only a
+                counted frame goes to the GPU.
 
         Returns:
             FrameSaturation: masks and fractions of shape ``(rows - top - bottom, n_bins)``.
         """
+        if self.fast:
+            return self._frame_levels(raw, level, hot, enabled, calibration, inverted, binner, row_crop,
+                                      profiler, counts)
         profiler = profiler or _NoProfiler()
         with profiler.time("sat_detect"):
             raw_saturation = detect_raw(raw, level, self.near_ratio, counts=counts)
@@ -539,6 +817,147 @@ class SaturationPropagator:
                                crop_rows(clip_fraction, crop), crop_rows(near_fraction, crop),
                                raw_saturation.raw_clipped_fraction, raw_saturation.raw_near_fraction,
                                raw_saturation.level, self.near_ratio)
+
+    # ── the levels pass ─────────────────────────────────────
+
+    def _frame_levels(self, raw, level, hot, enabled, calibration, inverted, binner, row_crop, profiler,
+                      counts) -> FrameSaturation:
+        """:meth:`frame` with both masks carried together as uint8 levels (same result)."""
+        profiler = profiler or _NoProfiler()
+        raw, level, near_ratio, threshold, counts = _checked(raw, level, self.near_ratio, counts)
+        rows, cols = raw.shape
+        top, bottom = (max(0, int(v)) for v in row_crop)
+        if top + bottom >= rows:
+            top = bottom = 0
+        shape = (rows - top - bottom, len(binner.iL))
+        if int(binner.v_) != cols:
+            raise ValueError(f"Binner fitted for {binner.v_} spectral pixels, frame has {cols}")
+        blank = None
+        if raw.size == 0 or (counts is not None and counts[1] == 0):
+            blank = (0, 0)
+        else:
+            geometry = self.geometry(calibration, inverted, (rows, cols))
+            bins = self._bin_tables(binner)
+            gpu = None
+            if counts is not None:
+                gpu = self._gpu_for(geometry, raw, level, threshold, hot, enabled, bins, top, shape[0])
+            if gpu is not None:
+                with profiler.time("sat_gpu"):
+                    clip_any, near_any, clip_fraction, near_fraction = gpu.frame(
+                        raw, threshold, level, hot, enabled, bins, top, shape[0])
+                n_clipped, n_near = counts
+            else:
+                out = self._cpu_levels(raw, threshold, level, hot, enabled, geometry, bins, top, shape[0], profiler)
+                if isinstance(out[0], int):
+                    blank = out
+                else:
+                    clip_any, near_any, clip_fraction, near_fraction, n_clipped, n_near = out
+        if blank is not None:
+            empty, zero = _zeros(shape, np.bool_), _zeros(shape, np.float32)
+            return FrameSaturation(empty, empty, zero, zero, 0.0, 0.0, level, near_ratio)
+        size = float(raw.size)
+        return FrameSaturation(clip_any, near_any, clip_fraction, near_fraction,
+                               int(n_clipped) / size, int(n_near) / size, level, near_ratio)
+
+    def _bin_tables(self, binner):
+        """``(binner, iL, iR, w)`` as contiguous int32 (cached for the binner object)."""
+        if self._bins is None or self._bins[0] is not binner:
+            self._bins = (binner, *(np.ascontiguousarray(v, dtype=np.int32) for v in (binner.iL, binner.iR, binner.w)))
+        return self._bins
+
+    def _cpu_levels(self, raw, threshold, level, hot, enabled, geometry, bins, top, out_rows, profiler=None):
+        """The levels pass on the CPU (numba, a fixed thread count by frame size):
+        ``(clip_any, near_any, clip_fraction, near_fraction, n_clipped, n_near)`` of the cropped
+        rows, or ``(0, 0)`` when nothing is near saturation."""
+        profiler = profiler or _NoProfiler()
+        rows, cols = raw.shape
+        if self._buffers is None or self._buffers[0] != raw.shape:
+            from .count import threads_for
+            self._buffers = (raw.shape, np.empty(raw.shape, np.uint8), np.empty(rows, np.bool_),
+                             np.empty(rows, np.int64), np.empty(rows, np.int64))
+            self._threads = threads_for(raw.size)
+        _shape, levels, row_any, near_rows, clip_rows = self._buffers
+        n_bins = bins[1].shape[0]
+        with _NumbaThreads(self._threads):
+            with profiler.time("sat_detect"):
+                n_clipped, n_near = _detect_levels(raw, threshold, level, levels, row_any, near_rows, clip_rows)
+            if n_near == 0:
+                return 0, 0
+            with profiler.time("sat_hot"):
+                _hot_levels(levels, row_any, hot, enabled)
+            with profiler.time("sat_remap"):
+                corrected, corrected_any = geometry.apply_levels(levels, row_any)
+            with profiler.time("sat_bin"):
+                near_any = np.zeros((out_rows, n_bins), np.bool_)
+                clip_any = np.zeros((out_rows, n_bins), np.bool_)
+                near_fraction = np.zeros((out_rows, n_bins), np.float32)
+                clip_fraction = np.zeros((out_rows, n_bins), np.float32)
+                _bin_levels(np.ascontiguousarray(corrected), np.ascontiguousarray(corrected_any), int(top),
+                            bins[1], bins[2], bins[3], near_any, near_fraction, clip_any, clip_fraction)
+        return clip_any, near_any, clip_fraction, near_fraction, int(n_clipped), int(n_near)
+
+    def _gpu_off(self, exc) -> None:
+        if self.device == "gpu":
+            raise exc
+        if self._gpu is not False:
+            self.gpu_reason = f"{type(exc).__name__}: {exc}"
+            log = logger.info if isinstance(exc, ImportError) else logger.warning
+            log("Saturation mask on the CPU: %s", self.gpu_reason)
+        self._gpu = False
+        self._gpu_checked = None
+
+    def _gpu_for(self, geometry, raw, level, threshold, hot, enabled, bins, top, out_rows):
+        """The GPU mask for this frame's settings, checked against the CPU; ``None``: use the CPU."""
+        if self.device == "cpu" or self._gpu is False or not geometry.uses_taps:
+            return None
+        key = (id(geometry), bins[0] is not None and id(bins[0]), id(getattr(hot, "_hot_coords", None)),
+               bool(enabled), int(top), int(out_rows), raw.dtype.str, raw.shape, int(level), float(threshold))
+        if self._gpu is not None and self._gpu_checked == key:
+            return self._gpu
+        try:
+            if self._gpu is None or self._gpu.geometry is not geometry:
+                from .gpu import GpuLevels
+                self._gpu = GpuLevels(geometry)
+            self._check_gpu(raw, level, threshold, hot, enabled, geometry, bins, top, out_rows)
+        except Exception as exc:                     # noqa: BLE001 - the CPU is used instead
+            self._gpu_off(exc)
+            return None
+        if self._gpu_checked is None:
+            logger.info("Saturation mask on the GPU (checked against the CPU)")
+        self._gpu_checked = key
+        self.gpu_reason = ""
+        return self._gpu
+
+    def _check_gpu(self, raw, level, threshold, hot, enabled, geometry, bins, top, out_rows) -> None:
+        """Raise unless the GPU gives the CPU's four arrays on a check frame (scattered near /
+        clipped pixels and a dense band, in this frame's dtype and shape)."""
+        sample = _check_frame(raw.shape, raw.dtype, level, threshold)
+        cpu = self._cpu_levels(sample, threshold, level, hot, enabled, geometry, bins, top, out_rows)
+        if isinstance(cpu[0], int):
+            return                                   # this dtype cannot reach the thresholds
+        gpu = self._gpu.frame(sample, threshold, level, hot, enabled, bins, top, out_rows)
+        names = ("clipped_mask", "near_saturation_mask", "affected_fraction", "near_affected_fraction")
+        for name, a, b in zip(names, cpu[:4], gpu):
+            if a.shape != b.shape or a.dtype != b.dtype or not np.array_equal(a, b):
+                raise RuntimeError(f"GPU saturation mask differs from the CPU ({name})")
+
+
+def _check_frame(shape, dtype, level, threshold):
+    """A raw frame for the GPU check: scattered near / clipped pixels and a dense band of rows."""
+    dtype = np.dtype(dtype)
+    if dtype.kind in "ui":
+        top = int(np.iinfo(dtype).max)
+        near_value, clip_value = min(int(math.ceil(threshold)), top), min(int(level), top)
+    else:
+        near_value, clip_value = float(threshold), float(level)
+    u = np.random.default_rng(20261211).random(shape)
+    raw = np.zeros(shape, dtype)
+    rows = shape[0]
+    band = np.zeros(shape, bool)
+    band[rows // 3: rows // 3 + max(1, rows // 10)] = True
+    raw[(u < 0.004) | (band & (u < 0.4))] = near_value
+    raw[(u < 0.002) | (band & (u < 0.2))] = clip_value
+    return raw
 
 
 # ── bit packing (for the recording; the sidecar format is Phase 3) ──────────

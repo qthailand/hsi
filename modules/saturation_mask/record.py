@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
+from numba import njit
 
 from .core import NEAR_RATIO, POLICY, FrameSaturation, pack_mask, unpack_mask
 
@@ -60,6 +61,40 @@ class LevelEvidence:
 
 
 # ── one recorded frame ────────────────────────────────────────────────────
+
+@njit(cache=True, nogil=True)
+def _pack_cells(near, clipped, near_fraction, clip_fraction, width, at, near_count, clipped_here, clip_count):
+    """One pass over a frame's ``(rows, bands)`` cells (:meth:`SaturationRecord.from_frame`):
+    at each near cell, in C order, its flat index (when ``at`` has room), ``rint(fraction * w)``
+    of both fractions and whether it clipped. Returns whether any did."""
+    rows, bands = near.shape
+    keep_at = at.shape[0] > 0
+    any_clipped = False
+    k = 0
+    for r in range(rows):
+        for b in range(bands):
+            if near[r, b]:
+                w = np.float64(width[b])
+                if keep_at:
+                    at[k] = r * bands + b
+                near_count[k] = np.rint(np.float64(near_fraction[r, b]) * w)
+                clip_count[k] = np.rint(np.float64(clip_fraction[r, b]) * w)
+                hit = clipped[r, b]
+                clipped_here[k] = hit
+                any_clipped |= hit
+                k += 1
+    return any_clipped
+
+
+def warm_up() -> None:
+    """Compile (or load from Numba's cache) the pack kernel for the arrays frames carry."""
+    cells = np.zeros((1, 2), np.bool_)
+    fractions = np.zeros((1, 2), np.float32)
+    for width in (np.ones(2, np.int32), np.ones(2, np.int64)):
+        for count_type in (np.uint8, np.uint16):
+            for at in (np.zeros(0, np.int64), np.zeros(1, np.int64)):
+                counts = np.zeros(1, count_type)
+                _pack_cells(cells, cells, fractions, fractions, width, at, counts, np.zeros(1, np.bool_), counts.copy())
 
 @dataclass(frozen=True)
 class SaturationRecord:
@@ -113,35 +148,40 @@ class SaturationRecord:
     def from_frame(cls, frame: FrameSaturation, width) -> "SaturationRecord":
         """Compact ``frame``; ``width`` is the binner's ``w`` (pixels per band, the bands of
         ``frame``), which turns the affected fractions back into exact counts."""
-        near = np.ascontiguousarray(frame.near_saturation_mask)
+        near = np.ascontiguousarray(frame.near_saturation_mask, dtype=np.bool_)
         shape = tuple(int(v) for v in near.shape)
-        at = np.flatnonzero(near)
         scalars = (float(frame.raw_clipped_fraction), float(frame.raw_near_fraction), int(frame.level),
                    float(frame.near_ratio), frame.policy)
-        if at.size == 0:
-            return cls(shape, None, None, None, None, None, *scalars)
         width = np.asarray(width)
         if width.shape != (shape[1],):
             raise ValueError(f"width has {width.shape} entries, the frame {shape[1]} bands")
+        if width.dtype.kind not in "ui":
+            width = width.astype(np.int64)
         count_type = np.uint8 if int(width.max(initial=0)) <= np.iinfo(np.uint8).max else np.uint16
-        w = width[at % shape[1]].astype(np.float64)
 
-        def counts(fraction):
-            return np.rint(np.ascontiguousarray(fraction).ravel()[at] * w).astype(count_type)
+        def same(values, dtype=None):
+            values = np.ascontiguousarray(values, dtype=dtype)
+            if values.shape != near.shape:
+                raise ValueError(f"frame arrays {values.shape} and {near.shape} differ")
+            return values
 
+        n = int(np.count_nonzero(near))
+        if n == 0:
+            return cls(shape, None, None, None, None, None, *scalars)
         cells = shape[0] * shape[1]
-        if at.size * 4 < (cells + 7) // 8:                     # indices smaller than the packed mask
-            near_index, near_packed = at.astype(np.uint32), None
-        else:
-            near_index, near_packed = None, pack_mask(near)[0]
-        clipped_here = np.ascontiguousarray(frame.clipped_mask).ravel()[at]
-        if clipped_here.any():
-            clipped_at = np.packbits(clipped_here, bitorder="little")
-            clipped_count = counts(frame.affected_fraction)
+        sparse = n * 4 < (cells + 7) // 8                       # indices smaller than the packed mask
+        at = np.empty(n if sparse else 0, np.int64)
+        near_count = np.empty(n, count_type)
+        clipped_here = np.empty(n, np.bool_)
+        clip_count = np.empty(n, count_type)
+        any_clipped = _pack_cells(near, same(frame.clipped_mask, np.bool_), same(frame.near_affected_fraction),
+                                  same(frame.affected_fraction), width, at, near_count, clipped_here, clip_count)
+        near_index, near_packed = (at.astype(np.uint32), None) if sparse else (None, pack_mask(near)[0])
+        if any_clipped:
+            clipped_at, clipped_count = np.packbits(clipped_here, bitorder="little"), clip_count
         else:
             clipped_at = clipped_count = None
-        return cls(shape, near_index, near_packed, clipped_at, counts(frame.near_affected_fraction),
-                   clipped_count, *scalars)
+        return cls(shape, near_index, near_packed, clipped_at, near_count, clipped_count, *scalars)
 
     def to_frame(self, width) -> FrameSaturation:
         """The :class:`~.core.FrameSaturation` this record was made from (``width`` as given to
