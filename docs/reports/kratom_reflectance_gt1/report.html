@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>Reflectance เกิน 1 ทั้งที่ raw ไม่ saturate — Kratom/Plastic Afternoon test</title>
+<style>
+  @page { size: A4; margin: 10mm 13mm 9mm 13mm; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font-family: "Leelawadee UI", "Leelawadee", Tahoma, sans-serif;
+    font-size: 9pt; line-height: 1.45; color: #111; margin: 0;
+    counter-reset: sec; zoom: 0.92;
+  }
+  .title { font-size: 14pt; font-weight: 700; margin: 0; line-height: 1.3; }
+  .sub { font-size: 8.4pt; color: #444; margin: 1pt 0 3pt; }
+  hr { border: 0; border-top: 0.6pt solid #000; margin: 2pt 0 5pt; }
+  .abstract { border-left: 2.5pt solid #1F4E79; background: #f2f6fa; padding: 3pt 7pt; margin: 0 0 3pt; }
+  h2 { font-size: 9.6pt; color: #1F4E79; margin: 4.5pt 0 1.5pt; counter-increment: sec; }
+  h2::before { content: counter(sec) ". "; }
+  p { margin: 1pt 0 2pt; text-align: justify; }
+  ol, ul { margin: 1pt 0 2pt; padding-left: 15pt; }
+  li { margin: 0.5pt 0; }
+  code { font-family: Consolas, monospace; font-size: 7.9pt; }
+  table { border-collapse: collapse; margin: 3pt auto 1pt; font-size: 8.4pt; }
+  th, td { padding: 0.8pt 9pt; text-align: center; }
+  thead tr { border-top: 1pt solid #000; border-bottom: 0.5pt solid #000; }
+  tbody tr:last-child { border-bottom: 1pt solid #000; }
+  .note { font-size: 7.6pt; color: #444; text-align: center; margin: 0 0 2pt; }
+  .math { font-family: "Cambria Math", Cambria, serif; font-style: italic; }
+  figure { margin: 0; page-break-before: always; break-before: page; }
+  figure img { width: 100%; display: block; margin: 0 auto; max-height: 238mm; object-fit: contain; }
+  figcaption { font-size: 8.2pt; color: #333; margin-top: 1pt; }
+  b { font-weight: 700; }
+  .eqs { font-family: "Cambria Math", Cambria, "Leelawadee UI", serif; font-size: 9.6pt; margin: 2pt 0 1pt 18pt; }
+  .eqs i { font-family: Cambria, serif; }
+  .eq { display: flex; justify-content: space-between; align-items: center; margin: 1.5pt 0; }
+  .eqn { font-family: "Leelawadee UI", sans-serif; font-size: 8.6pt; color: #333; }
+  .frac { display: inline-flex; flex-direction: column; vertical-align: middle; text-align: center; margin: 0 2pt; }
+  .frac > span:first-child { border-bottom: 0.6pt solid #000; padding: 0 2pt; }
+  .frac > span { line-height: 1.25; }
+  figure.inline { page-break-before: auto; break-before: auto; margin: 3pt 0 2pt; }
+  figure.inline img { width: 100%; }
+  .steps { margin: 2pt 0 2pt 4pt; }
+  .step { display: flex; gap: 8pt; margin: 2.5pt 0; align-items: flex-start; }
+  .step .no { flex: 0 0 34pt; font-weight: 700; color: #fff; background: #1F4E79; border-radius: 3pt; text-align: center; padding: 0.5pt 0; height: fit-content; }
+  .formula { display: inline-block; margin: 3pt 0 2pt 10pt; font-size: 9.6pt; }
+  .small { font-size: 8pt; color: #444; }
+  .keybox { border: 0.8pt solid #c0504d; background: #fdf3f2; padding: 3pt 7pt; margin: 4pt 0 2pt; border-radius: 2pt; }
+  .legend { font-size: 8.1pt; color: #333; }
+</style>
+</head>
+<body>
+
+<p class="title">ทำไม cube raw ไม่ saturate แต่ cube reflectance มีค่าเกิน 1</p>
+<p class="sub">Kratom / Plastic — Afternoon test (สแกน 8 ธ.ค. 2569) &nbsp;|&nbsp; รายงานวันที่ 9 ธ.ค. 2569</p>
+<hr>
+
+<div class="abstract"><b>สรุป:</b> ตรวจครบทั้ง 4 cube ได้ผลเหมือนกันทุก cube: การสอบเทียบถูกต้อง ทั้ง raw และแผ่น reference ไม่ saturate
+ค่า <i>R</i> &gt; 1 (1.1–1.4% ของ pixel) เป็นหย่อมบนผิวตัวอย่างที่สว่างกว่าส่วนปกติราว 1.7–1.8 เท่า
+สาเหตุหลัก (ราว 75–90%) คือผิวตัวอย่างได้แสงมากขึ้นเพราะความสูงหรือความเอียงของผิว ที่เหลือคือแสงสะท้อนจากผิวหน้า (specular)
+raw ไม่ sat เพราะ <i>R</i> = 1 ตรงกับราว 23,500 count เท่านั้น (36% ของเพดาน) raw จึงขึ้นได้ถึง <i>R</i> ≈ 2.7 ก่อนจะ sat</div>
+
+<h2>ข้อมูลที่ใช้</h2>
+<p>4 cube (Afternoon_Kratom_Plastic_01–04) ตัวอย่างอยู่ในถาดหลุม 2×6; กล้อง fxo992MXGE-T, bin 2, exposure 3 ms, gain 1, 905–1694 nm (159 bands);
+dark, hot pixel, smile และ keystone corrected.
+<b>แผ่น reference</b> คือ Spectralon 40% (แผ่นกลมสีเทา ค่าสะท้อนตามตาราง <code>Spectralon_ref-040</code> = 0.44–0.47) วางอยู่ข้างถาด (รูป 1a)
+แอปสแกนแผ่นนี้แล้วบันทึกเป็น <b>ไฟล์ reference</b>: <code>ref_20261208_172912</code> ใช้กับ cube 01–03 และ <code>ref_20261208_171930</code> ใช้กับ cube 04 (รูป 1b, 1c)
+แล้วคำนวณ reflectance อัตโนมัติทีละ frame ร่วมกับ flat-field <code>flat_20261201_174556</code>. <b>cube raw ยังไม่ได้หาร flat-field</b> (flat-field ใช้ในขั้น 2)</p>
+<figure class="inline">
+<img src="fig_reference.svg" alt="reference panel">
+<figcaption><b>รูป 1</b> (a) แผ่น reference (วงฟ้า) ใน cube 04 ดูมืดกว่าผงตัวอย่าง ยืนยันว่าเป็นแผ่นสีเทา 40% ตามตาราง ไม่ใช่แผ่นขาว 99%
+&nbsp; (b, c) ROI ที่เลือกบนแผ่น reference ของไฟล์ reference แต่ละไฟล์ ครอบแผ่นได้เพียงราว 45 แถว slit จึงใช้ flat-field ขยายผลไปทุกแถว</figcaption>
+</figure>
+
+<h2>วิธีคำนวณ reflectance (3 ขั้น)</h2>
+<div class="steps">
+<div class="step"><span class="no">ขั้น 1</span><span><b>หัก dark:</b> &nbsp;<i>c</i> = <i>DN</i> − <i>D</i> &nbsp;→ ได้ cube raw ที่บันทึกไว้</span></div>
+<div class="step"><span class="no">ขั้น 2</span><span><b>หา <i>W</i> = count ที่เท่ากับ <i>R</i> = 1</b> ของแต่ละแถว slit และแต่ละ band จากแผ่น reference:<br>
+<span class="formula"><i>W</i>(<i>y</i>,λ) = <span class="frac"><span>count ของแผ่น reference ใน ROI</span><span>ค่าสะท้อนของแผ่น reference (≈ 0.45)</span></span> × <i>F</i>(<i>y</i>,λ)</span><br>
+<span class="small">แผ่น reference สะท้อนเพียง 45% count ที่เท่ากับ <i>R</i> = 1 จึงสูงกว่า count ของแผ่นราว 2.2 เท่า; <i>F</i> คือ flat-field ซึ่งปรับค่าจากแถวที่ ROI ครอบไปยังแถวอื่น</span></span></div>
+<div class="step"><span class="no">ขั้น 3</span><span><b>หาร:</b> &nbsp;<i>R</i> = <i>c</i> / <i>W</i></span></div>
+</div>
+<div class="keybox"><b>ผลที่ตามมา:</b> <i>R</i> &gt; 1 เมื่อ <i>c</i> &gt; <i>W</i> และไม่ได้เกี่ยวกับ saturation
+ที่ 1250 nm แผ่น reference ได้ราว 10,800 count ดังนั้น <i>W</i> ≈ 10,800 / 0.456 ≈ <b>23,500 count</b> ขณะที่ sensor sat ที่ <b>65,520 count</b><br>
+<b>ตัวอย่าง:</b> pixel ที่ได้ <i>c</i> = 40,000 count จะได้ <i>R</i> = 40,000 / 23,500 = <b>1.70</b> ทั้งที่ยังห่างจาก sat อีก 25,000 count
+และ <i>R</i> จะขึ้นได้ถึง 65,520 / 23,500 ≈ <b>2.7</b> ก่อนที่ raw จะ sat</div>
+<p class="legend"><i>y</i> = แถว slit, λ = band; <i>DN</i> = count จาก sensor หลังแก้ hot pixel, smile และ keystone; <i>D</i> = dark (เฉลี่ย 50 frame).
+ในโค้ดเก็บเป็น factor = 1/<i>W</i> (<code>factors.npy</code>) และคำนวณ <i>R</i> = <i>c</i> × factor ซึ่งให้ผลเดียวกัน</p>
+
+<h2>ผลการตรวจ</h2>
+<ol>
+<li><b>raw ไม่ sat:</b> raw สูงสุดของทั้ง 4 cube อยู่ที่ 51.7k–65.1k ต่ำกว่าเพดาน 65,520 (รูป 2a–d) pixel ที่ <i>R</i> &gt; 1 มี raw มัธยฐานเพียง 19–20.5k
+และในรูป 2e จุดที่ <i>R</i> &gt; 1 อยู่ทางซ้ายของเส้น saturation ทั้งหมด</li>
+<li><b>แผ่น reference ไม่ sat และ <i>W</i> ถูกต้อง:</b> ROI บนแผ่น reference มี <code>saturated_px = 0</code> และสัญญาณสูงสุดเพียง 19% ของเพดาน;
+<i>W</i> ที่คำนวณย้อนจาก raw / <i>R</i> ตรงกับที่ไฟล์ reference บันทึกไว้ (ต่างกันไม่เกิน 1%)</li>
+<li><b>อ่านแผ่น reference กลับได้ตรง:</b> แผ่น reference ที่อยู่ในภาพ cube 04 (คนละแถว slit กับ ROI) อ่านค่าได้สูงกว่าตาราง 2–3% ในช่วง 1050–1550 nm (รูป 2h)</li>
+<li><b>ตำแหน่ง:</b> <i>R</i> &gt; 1 อยู่เป็นหย่อมในบางหลุม และเปลี่ยนตำแหน่งไปตามการวางตัวอย่างในแต่ละ cube (รูป 2a–d)
+ไม่ได้เกินทั้งแถว slit ทั้ง band หรือที่ขอบภาพ จึงตัดความเป็นไปได้ว่า flat-field หรือไฟล์ reference ผิด; สัดส่วนต่อ band เป็นไปตามสเปกตรัมของตัวอย่าง (รูป 2g)</li>
+<li><b>ลักษณะของส่วนที่เกิน:</b> สเปกตรัมของจุดสว่างหารด้วยสเปกตรัมปกติได้เกือบคงที่ 1.70–1.83 (รูป 2f) เมื่อ fit แบบ
+<i>R</i><sub>สว่าง</sub> = <i>a</i>·<i>R</i><sub>ปกติ</sub> + <i>b</i> ได้ <i>a</i> = 1.58–1.67 และ <i>b</i> = 0.05–0.13 คือส่วนที่เกินเป็นการคูณราว 75–90%
+และเป็นการบวกราว 10–25% แถบดูดกลืนน้ำ 1450 nm จึงตื้นลงเล็กน้อย (0.32 → 0.25)</li>
+</ol>
+
+<h2>สาเหตุที่น่าจะเป็น</h2>
+<p><b>เรขาคณิตของผิวตัวอย่างเป็นหลัก:</b> ผิวในหลุมไม่เรียบ มีก้อนหรือเนินที่เอียงหันเข้าหาหลอด หรืออยู่สูงกว่าระนาบของแผ่น reference
+ไฟแบบ line ของ pushbroom ไวต่อความสูงและความเอียงมาก จุดเหล่านี้จึงได้แสงมากกว่าแผ่น reference (ส่วนที่คูณ)
+ร่วมกับ<b>แสงสะท้อนจากผิวหน้า</b>ของด้านที่หันเข้าหาหลอด (ส่วนที่บวก) ข้อนี้อนุมานจากข้อมูล ยังไม่ได้ทดสอบซ้ำ</p>
+
+<h2>ข้อเสนอแนะ</h2>
+<ul>
+<li><b>ตอนวัด:</b> กดผิวตัวอย่างให้เรียบ (เช่นใช้กระจกสไลด์) วางแผ่น reference ที่ความสูงเดียวกับผิวตัวอย่าง แล้วสแกนซ้ำเพื่อยืนยัน หย่อม <i>R</i> &gt; 1 ควรหายไปเกือบหมด</li>
+<li><b>ตอนวิเคราะห์:</b> ไม่ควร clip ค่าที่ 1 ใช้ SNV ซึ่งตัดได้ทั้งส่วนคูณและส่วนบวก หรือใช้ mask ที่ max <i>R</i> &gt; 1 ตัด pixel พวกนี้ออก</li>
+<li><b>ปลาย band</b> (&lt;950 nm และ &gt;1650 nm) แผ่น reference อ่านได้สูงกว่าตาราง 5–75% เพราะ count ต่ำ (1–3k) (รูป 2h) ควรตัดออกหรือให้น้ำหนักน้อยลง</li>
+</ul>
+
+<figure>
+<img src="fig_evidence.svg" alt="evidence figure">
+<figcaption><b>รูป 2 หลักฐานจากทั้ง 4 cube</b><br>
+<b>(a–d)</b> ภาพ raw เฉลี่ยทุก band (สีเทา) ของแต่ละ cube; สีเหลือง–แดงคือ pixel ที่ max <span class="math">R</span> &gt; 1 จะเห็นว่าเกิดเป็นหย่อมบนตัวอย่างในบางหลุม ตำแหน่งเปลี่ยนตามการวางตัวอย่างในแต่ละ cube และไม่เกิดที่ขอบภาพหรือตลอดแถว slit<br>
+<b>(e)</b> <span class="math">R</span> กับ raw ที่ 1250 nm ของทุก pixel บนตัวอย่างจากทั้ง 4 cube (สีเข้ม = มีจำนวน pixel มาก) แต่ละแนวเส้นคือกลุ่มแถว slit ที่ <i>W</i> ต่างกัน
+จุดที่ <span class="math">R</span> &gt; 1 (พื้นสีส้ม) มี raw ต่ำกว่าเส้น saturation (เส้นประแดง) ทั้งหมด เพราะ <span class="math">R</span> = 1 (<i>W</i>) อยู่ที่ราว 18–25k count<br>
+<b>(f)</b> อัตราส่วนสเปกตรัมมัธยฐานของ pixel <span class="math">R</span> &gt; 1.2 ต่อ pixel ปกติ ถ้าส่วนที่เกินเกิดจากการคูณล้วน (ได้แสงมากขึ้น) อัตราส่วนจะคงที่ (เส้นประ)
+ถ้าเกิดจากการบวกล้วน (specular) อัตราส่วนจะสูงขึ้นในแถบดูดกลืน (เส้นจุด) ข้อมูลจริงทั้ง 4 cube อยู่ใกล้เส้นประ และยกขึ้นเล็กน้อยที่ 1450 nm คือคูณเป็นหลักและมีส่วนบวกเล็กน้อย<br>
+<b>(g)</b> สัดส่วน pixel ที่ <span class="math">R</span> &gt; 1 ในแต่ละ band เป็นไปตามรูปร่างสเปกตรัมของตัวอย่าง คือมากที่สุดราว 1100 nm และน้อยมากหลัง 1400 nm ไม่ได้กระจุกที่ band ใด band หนึ่ง<br>
+<b>(h)</b> แผ่น reference ที่อยู่ในภาพ cube 04 อ่านค่าได้สูงกว่า table 2–3% ในช่วง 1050–1550 nm แสดงว่าการสอบเทียบถูกต้อง ส่วนปลาย band ที่ count ต่ำอ่านได้สูงกว่า</figcaption>
+</figure>
+
+</body>
+</html>
