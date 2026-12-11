@@ -10,5 +10,6 @@
     555.0,
     465.0
   ],
-  "wavelength_range_nm": {}
+  "wavelength_range_nm": {},
+  "saturation_tracking": true
 }
