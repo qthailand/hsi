@@ -1777,6 +1777,11 @@ class ScanController:
         confirm = getattr(self.win, "confirm_discard_result", None)   # absent on test windows
         if confirm is not None and not confirm("Starting a new scan"):
             return
+        # the last result goes now (as the question said), not when the new cube replaces it: its
+        # cube and raw spectrogram would otherwise stay in RAM through the whole next scan
+        release = getattr(self.win, "release_result", None)
+        if release is not None:
+            release()
 
         # ── reset buffers ─────────────────────────────────────
         self._raw_metadata = self._collect_raw_metadata()

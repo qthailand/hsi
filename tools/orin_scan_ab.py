@@ -158,6 +158,15 @@ def main(argv=None) -> int:
         return original_launch(*a, **k)
     controller._launch_stage = launch
 
+    # free RAM when the controller plans the scan's storage (after Start let go of the last result)
+    original_plan = controller._recording_plan
+
+    def plan(*a, **k):
+        if not k.get("reclaim"):
+            stamps["free_at_plan"] = memory_guard.available_bytes()
+        return original_plan(*a, **k)
+    controller._recording_plan = plan
+
     results, checks = [], []
     last_status = {"text": ""}
     original_status = controller.win.set_status
@@ -221,6 +230,7 @@ def main(argv=None) -> int:
             return record
         expected = float(scan.expected_scan_seconds())
         finished = pump(lambda: controller.state != controller.SCANNING, timeout or expected + 90)
+        record["free_at_plan"] = stamps.get("free_at_plan")
         record["start_delay_s"] = (stamps["launch"] - started) if "launch" in stamps else None
         record["finished"] = finished
         if "launch" not in stamps:                     # refused or failed while preparing memory

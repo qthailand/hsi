@@ -1023,6 +1023,25 @@ class ScanWindow(QWidget):
         """True while the last scan's cube exists only in RAM (never exported, not discarded)."""
         return (self._pending_cube is not None or self._pending_calibrated is not None) and self._result_at_risk
 
+    def release_result(self):
+        """Let go of the last scan's result: its cube (counts and reflectance) and raw spectrogram,
+        with the buttons that open them. Start calls it once the result may be discarded
+        (:meth:`confirm_discard_result`), so its memory is free before the next scan is planned
+        and recorded; a viewer already opened on it keeps its own reference."""
+        self.clear_scan_calibration()
+        self._pending_cube = None
+        self._pending_wavelengths = None
+        self._pending_spectrogram = None
+        self._pending_spectrogram_metadata = None
+        self._result_at_risk = False
+        for button, text in ((self.open_cube_viewer_btn, "Open Cube Viewer"),
+                             (self.open_calibration_btn, "Open Calibration"),
+                             (self.open_spectrogram_btn, "Spectrogram Viewer")):
+            button.setEnabled(False)
+            button.setText(text)
+        self.save_reference_btn.setEnabled(False)
+        self.save_flatfield_btn.setEnabled(False)
+
     def mark_result_saved(self, cube):
         """``cube`` was exported; if it is the pending result (its raw counts or its reflectance),
         losing it needs no question."""
