@@ -42,6 +42,8 @@ from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QMessageBox
 
 from modules.acquisition import ScanSession, build_raw_metadata
+from modules.acquisition import frame_store
+from modules.acquisition.thread import MemoryPreparation
 from modules.dark import DarkFrameLibrary, select_dark, valid_temperature
 from modules.stage import StageThread
 
@@ -94,6 +96,30 @@ class FlatFieldFrame:
         self.factors = factors
 
 
+def _storage_mode(controller) -> str:
+    """The ``record_storage`` setting of ``controller`` (``"dynamic"`` without a config)."""
+    return str(getattr(getattr(controller, "config", None), "record_storage", "dynamic") or "dynamic")
+
+
+def _memory_metadata(report: dict) -> dict:
+    """Spectrogram-metadata keys of a recording's ``Scan memory`` figures (absent ones left out)."""
+    if not report:
+        return {}
+    meta = {"record_storage": report.get("storage")}
+    if report.get("storage") == "preallocated":
+        meta.update(record_reserved_bytes=report.get("reserved_bytes"), record_lock_status=report.get("lock_status"),
+                    record_locked_bytes=report.get("locked_bytes"), record_late_frames=report.get("late_frames"),
+                    record_slot_policy=report.get("slot_policy"), record_stop_reason=report.get("stop_reason"))
+    latency = report.get("recorder_us") or {}
+    if latency:
+        meta.update(recorder_p99_us=round(latency["p99"], 1), recorder_max_us=round(latency["max"], 1))
+    counters = report.get("counters") or {}
+    for key in ("major_faults", "swap_in", "swap_out"):
+        if key in counters:
+            meta[f"record_{key}"] = counters[key]
+    return {k: v for k, v in meta.items() if v is not None}
+
+
 class ScanController:
     """Glue between the scan window, the camera/stage and the GUI-free scan session.
 
@@ -124,6 +150,9 @@ class ScanController:
     _closing = False                    # cleanup started: the worker's end is not a failure
     _last_preview_error = ""            # the worker's last error message, shown if it stops
     _scan_end_reason = ""               # why the last scan ended early; kept in "Stage returned home"
+    _preparation = None                 # MemoryPreparation of the scan about to start (frame storage)
+    _preparation_warnings = ()          # calibration warnings to show once that scan's stage starts
+    _scan_incomplete = ""               # why the scan running stopped short (storage full); kept in its metadata
     _range_requested = None             # range last sent to the worker (or applied), (lo, hi) nm or None
     _range_applied = None               # range the worker reported in use
     _range_dirty = False                # a user edit is waiting for the worker's answer
@@ -1022,7 +1051,8 @@ class ScanController:
                          "resolution_nm", "stage_type",
                          "speed_um_s", "speed_um_s_achieved", "degree_per_second",
                          "degree_per_second_achieved", "duration_s", "duration_s_recorded",
-                         "line_rate_hz", "line_rate_source", "frames_missing", "along_track_step_um",
+                         "line_rate_hz", "line_rate_source", "frames_missing", "frames_missing_by_id",
+                         "along_track_step_um", "scan_incomplete", "scan_incomplete_reason",
                          "saturation_level", "saturation_level_source", "saturation_profile_status",
                          "saturation_profile_id", "saturation_checked_frames", "saturation_unchecked_frames",
                          "saturation_clipped_frames", "saturation_peak_clipped_percent")
@@ -1586,6 +1616,7 @@ class ScanController:
             # Cube frames are recorded per camera frame in the worker thread;
             # this (throttled) path only drives the live count and preview.
             self.win.set_recorded_count(self.preview_thread.recorded_count())
+            self._check_recording_stop()
 
         if self.profile_frame_ms > 0:
             elapsed_ms = (time.monotonic() - timestamp) * 1000.0
@@ -1772,10 +1803,20 @@ class ScanController:
 
         # ── state transition + stage launch ───────────────────
         warnings = self.calibration_warnings()
+        self._scan_incomplete = ""
         self._set_state(self.SCANNING)
         show_calibration = getattr(self.win, "set_scan_calibration", None)   # absent on test windows
         if show_calibration is not None and calibration_note is not None:
             show_calibration(*calibration_note)
+        if self._begin_memory_preparation(warnings):
+            return              # the stage starts once the frame storage is ready (_on_memory_ready)
+        if self.state != self.SCANNING:
+            return              # refused: not enough memory (back in PREVIEW, status says why)
+        self._launch_stage(warnings)
+
+    def _launch_stage(self, warnings):
+        """Start the motion stage of the scan that ``start_scan`` set up (frame storage, when
+        preallocated, is ready by now)."""
         self._create_and_start_stage()
         if warnings and self.state == self.SCANNING:   # not blocking; the cube header records them too
             logger.warning("Scan started with calibration warnings: %s", "; ".join(warnings))
@@ -1783,6 +1824,182 @@ class ScanController:
             if show is not None:
                 show(f"{len(warnings)} calibration warning{'s' if len(warnings) > 1 else ''}: "
                      + "; ".join(warnings))
+
+    # ── frame storage (record_storage = "preallocated") ───────────────
+
+    def _recording_plan(self, factors=None, keep_raw=None, reclaim=False):
+        """``(plan, problem)`` for the scan about to start: the frame storage to reserve
+        (``frame_store.RecordingPlan`` with its memory budget) or ``None`` (record dynamically:
+        no frame or frame rate known yet), and why the scan must not start (``None`` = it may).
+
+        Args:
+            factors: The factors the recording is multiplied by (float32 frames), or ``None``.
+            keep_raw: Keep Spectrogram; ``None`` = the checkbox.
+            reclaim: Count the previous scan's frame blocks still held (by the cube preview) as
+                free: they are let go before the storage is allocated.
+        """
+        layout_of = getattr(self.preview_thread, "recording_layout", None)
+        layout = layout_of() if layout_of is not None else None
+        rate = (self.preview_thread.correction_info() or {}).get("frame_rate_hz") if layout is not None else None
+        estimate = getattr(self.preview_thread, "frame_rate_estimate", None)
+        if layout is not None and not rate and estimate is not None:
+            rate, source = estimate()          # a camera that does not report its rate (POA): measured
+            if rate:
+                logger.info("Frame storage: frame rate %.1f Hz %s between frames", rate, source)
+        if layout is None or not rate:
+            logger.warning("Frame storage: %s yet - this scan records dynamically",
+                           "no frame processed" if layout is None else "camera frame rate unknown")
+            return None, None
+        if keep_raw is None:
+            keep_raw = bool(self.win.camera_controls.keep_spectrogram())
+        seconds = float(self.win.expected_scan_seconds())
+        height, bins = layout["binned_shape"]
+        if factors is not None:
+            record = frame_store.StreamLayout(tuple(np.shape(factors)), "float32")
+        else:
+            record = frame_store.StreamLayout((height, bins), "uint16", rows=tuple(layout["rows"]))
+        raw = frame_store.StreamLayout(layout["raw_shape"], layout["raw_dtype"]) if keep_raw else None
+        cfg = self.config
+        max_locked_mib = float(getattr(cfg, "record_max_locked_mib", 0.0) or 0.0)
+        plan = frame_store.make_plan(
+            record, raw, seconds, float(rate),
+            margin=float(getattr(cfg, "record_margin", frame_store.DEFAULT_MARGIN)),
+            block_mib=float(getattr(cfg, "record_block_mib", frame_store.DEFAULT_BLOCK_MIB)),
+            slot_policy=str(getattr(cfg, "record_slot_policy", frame_store.SLOT_STRICT)),
+            lock_policy=str(getattr(cfg, "record_lock_policy", frame_store.LOCK_PREFERRED)),
+            max_locked_bytes=None if max_locked_mib <= 0 else int(max_locked_mib * 2 ** 20))
+        estimate = frame_store.estimate_memory(plan, reclaim=reclaim)
+        problem = frame_store.capacity_problem(estimate)
+        logger.info("Scan memory plan: %.1f s at %.1f Hz = %d frames + %d margin, %s; %s",
+                    seconds, float(rate), plan.expected_frames, plan.reserve_frames - plan.expected_frames,
+                    "reflectance" if factors is not None else "counts",
+                    estimate.describe() + ("" if raw is None else " (Keep Spectrogram)"))
+        if problem:
+            longest = frame_store.max_seconds(plan, estimate)
+            hint = "" if longest is None else f"; about {longest:.0f} s fits"
+            if raw is not None:
+                hint += " (less memory without Keep Spectrogram)"
+            return None, f"{problem}{hint}"
+        return frame_store.with_budget(plan, estimate), None
+
+    def _begin_memory_preparation(self, warnings) -> bool:
+        """Reserve the scan's frame storage in the background (preallocated recording); the stage
+        starts when it is ready. Returns True when the preparation runs; False to start the stage
+        now (dynamic recording) or when the scan was refused (state back to PREVIEW)."""
+        if _storage_mode(self) != "preallocated" or self.preview_thread is None:
+            return False
+        if getattr(self.session, "reference_preview_id", None) is not None:
+            return False        # a visual-selection scan keeps RGB columns only: recorded dynamically
+        factors = getattr(self._frame_calibration, "factors", None)
+        try:
+            # first counting the last scan's frames as free: on refusal its preview stays
+            plan, problem = self._recording_plan(factors, reclaim=True)
+            if plan is not None and not problem:
+                # the last scan's frames go now, before the new blocks (the viewer keeps its cube)
+                self._show_in_cube_preview([])
+                gc.collect()
+                plan, problem = self._recording_plan(factors)
+        except Exception as exc:
+            logger.exception("Scan memory plan failed")
+            plan, problem = None, None
+            self.win.set_status(f"Frame storage unavailable ({exc}) - recording dynamically")
+        if problem:
+            self._abort_scan_start(f"Scan not started - {problem}")
+            return False
+        if plan is None:
+            return False
+        prep = MemoryPreparation(plan)
+        prep.progress.connect(lambda done, total, p=prep: self._on_memory_progress(p, done, total))
+        prep.ready.connect(lambda storage, p=prep: self._on_memory_ready(p, storage))
+        prep.failed.connect(lambda message, p=prep: self._on_memory_failed(p, message))
+        prep.cancelled.connect(lambda p=prep: self._on_memory_cancelled(p))
+        self._preparation, self._preparation_warnings = prep, tuple(warnings or ())
+        self.win.set_status(f"Preparing memory for the scan... ({plan.reserve_bytes / 1e9:.1f} GB)")
+        prep.start()
+        return True
+
+    def _on_memory_progress(self, prep, done, total):
+        if prep is self._preparation and total:
+            self.win.set_status(f"Preparing memory for the scan... {100 * done / total:.0f} % "
+                                f"({done / 1e9:.1f} of {total / 1e9:.1f} GB)")
+
+    def _on_memory_ready(self, prep, storage):
+        if prep is not self._preparation or self.state != self.SCANNING or self._closing:
+            storage.close()                     # cancelled meanwhile: let the memory go
+            return
+        self._preparation = None
+        try:
+            logger.info("Scan memory prepared: %s", storage.describe())
+            self.preview_thread.prepare_recording(storage)
+        except Exception as exc:              # never let a slot raise: Qt would end the application
+            logger.exception("Prepared frame storage could not be handed over")
+            storage.close()
+            self._abort_scan_start(f"Scan not started - frame storage: {exc}")
+            return
+        try:
+            # provenance of the scan as its stage starts (the preparation may have taken seconds)
+            self._raw_metadata = self._collect_raw_metadata()
+            start_temp = valid_temperature(getattr(self, "_last_temp", None))
+            if start_temp is not None:
+                self._scan_temps = [start_temp]
+        except Exception:
+            logger.debug("Scan start metadata not refreshed", exc_info=True)
+        warnings, self._preparation_warnings = self._preparation_warnings, ()
+        reserved = storage.record.reserved_bytes + (storage.raw.reserved_bytes if storage.raw is not None else 0)
+        if storage.locks.failures:
+            self.win.set_status("Scan memory not fully locked against swap: " + "; ".join(storage.locks.failures))
+        else:
+            self.win.set_status(f"Scan memory ready ({reserved / 1e9:.1f} GB, {storage.locks.status(reserved)})")
+        self._launch_stage(list(warnings))
+
+    def _on_memory_failed(self, prep, message):
+        if prep is not self._preparation:
+            return
+        self._preparation = None
+        self._abort_scan_start(f"Scan not started - frame storage: {message}")
+
+    def _on_memory_cancelled(self, prep):
+        if prep is self._preparation:           # cancelled by someone else than Stop (cleanup)
+            self._preparation = None
+            self._abort_scan_start("Scan cancelled while preparing memory")
+
+    def _cancel_memory_preparation(self, message="Scan cancelled while preparing memory") -> bool:
+        """Stop a preparation that runs (Stop pressed, camera error): back to PREVIEW. Returns
+        True when there was one."""
+        prep, self._preparation = self._preparation, None
+        if prep is None:
+            return False
+        prep.cancel()
+        self._abort_scan_start(message)
+        return True
+
+    def _abort_scan_start(self, message):
+        """Undo ``start_scan`` before the stage moved (no frames recorded): back to PREVIEW."""
+        logger.warning("%s", message)
+        if self.preview_thread is not None:
+            self.preview_thread.prepare_recording(None)
+            self.preview_thread.set_scanning(False)
+            self.preview_thread.set_keep_spectrogram(False)
+        self._frame_calibration = None
+        self._preparation_warnings = ()
+        self._hide_scan_calibration_note()
+        request_id = self.session.fail()
+        if request_id is not None and self.reference_preview_failed is not None:
+            self.reference_preview_failed(request_id, message)
+        self._set_state(self.PREVIEW)
+        self.win.set_status(message)
+
+    def _check_recording_stop(self):
+        """A preallocated recording that stopped itself (no free slot, strict policy): stop the
+        scan like Stop does and keep its frames as an incomplete scan."""
+        reason_of = getattr(self.preview_thread, "recording_stop_reason", None)
+        reason = reason_of() if reason_of is not None else None
+        if not reason or self.state != self.SCANNING or self._scan_incomplete:
+            return
+        self._scan_incomplete = reason
+        self.stop_scan_manually()
+        self._scan_end_reason = f"Scan stopped, incomplete: {reason} - frames so far kept"
+        self.win.set_status(self._scan_end_reason)
 
     # ── radiometric calibration of the frames ───────────────────────
 
@@ -1932,6 +2149,12 @@ class ScanController:
         from the stage move and the camera frame rate; unknown -> no refusal (``finish_scan`` still
         falls back to counts when the cube does not fit)."""
         try:
+            if _storage_mode(self) == "preallocated":
+                # what the preallocated float32 recording would really take (blocks, cube, raw stack);
+                # no frame layout known yet: the estimate below
+                plan, problem = self._recording_plan(np.ones(tuple(factor_shape), np.float32), reclaim=True)
+                if plan is not None or problem:
+                    return problem
             from modules.radiometric.auto import memory_problem
             seconds = float(self.win.expected_scan_seconds())
             rate = (self.preview_thread.correction_info() or {}).get("frame_rate_hz")
@@ -2142,7 +2365,8 @@ class ScanController:
         rate = info.get("line_rate_hz")
         if not rate:
             return {}, {}
-        meta = {key: info[key] for key in ("line_rate_hz", "line_rate_source", "frames_missing")
+        meta = {key: info[key] for key in ("line_rate_hz", "line_rate_source", "frames_missing",
+                                           "frames_missing_by_id")
                 if info.get(key) is not None}
         raw = getattr(self, "_raw_metadata", None) or {}
         if getattr(self.stage, "stage_type", None) == "linear":
@@ -2198,7 +2422,10 @@ class ScanController:
 
     def stop_scan_manually(self):
         """v1 behavior: build the cube from the frames recorded so far, then
-        let the stage return home in the background."""
+        let the stage return home in the background. While the scan's memory is still being
+        prepared (the stage has not moved), the scan is cancelled instead."""
+        if self._cancel_memory_preparation():
+            return
         if self.state == self.SCANNING:
             if self.stage is not None:
                 self.stage.request_stop()
@@ -2307,6 +2534,16 @@ class ScanController:
         self.last_scan_saturation = self._take_scan_saturation(len(images))
         saturation_metadata = self._take_scan_raw_saturation(len(images))
         raw = self.preview_thread.take_recorded_raw()
+        memory_of = getattr(self.preview_thread, "memory_report", None)
+        memory_report = memory_of() if memory_of is not None else {}
+        memory_metadata = _memory_metadata(memory_report)
+        if not self._scan_incomplete and memory_report.get("stop_reason"):
+            # the recorder stopped itself before a display frame let _check_recording_stop see it
+            self._scan_incomplete = memory_report["stop_reason"]
+            self._scan_end_reason = f"Scan stopped, incomplete: {self._scan_incomplete} - frames so far kept"
+            self.win.set_status(self._scan_end_reason)
+        if self._scan_incomplete:
+            memory_metadata.update(scan_incomplete=True, scan_incomplete_reason=self._scan_incomplete)
         self.win.set_recorded_count(len(images))     # the frames kept for the cube (after the trim)
         self.win.set_line_rate(line_rate)
         show_clipping = getattr(self.win, "set_scan_clipping", None)
@@ -2328,6 +2565,7 @@ class ScanController:
                 self._raw_metadata["duration_s_recorded"] = recorded_s
             self._raw_metadata.update(line_rate_metadata)
             self._raw_metadata.update(saturation_metadata)
+            self._raw_metadata.update(memory_metadata)
         self.last_scan_header = self._scan_header_metadata()
         # the saturation ceiling that applied to this scan (settings are locked while scanning; a
         # later dark / exposure / Smile change replaces the live one): a radiometric reference made
@@ -2510,6 +2748,15 @@ class ScanController:
         logger.info("ScanController cleanup started")
         self._closing = True
         self.session.recording = False
+        prep, self._preparation = self._preparation, None
+        if prep is not None:
+            prep.cancel()
+            prep.wait(2.0)
+        try:
+            if self.preview_thread is not None:
+                self.preview_thread.prepare_recording(None)     # storage prepared, never armed
+        except Exception as e:
+            logger.warning("Frame storage release error: %s", e)
 
         if self._settings_timer is not None and self._settings_timer.isActive():   # edits in the last second
             self._settings_timer.stop()

@@ -80,9 +80,13 @@ def load_app_config(path: str | None = None) -> AppConfig:
                                                                  "target_temperature_c", "rotation_degree",
                                                                  "rotation_speed_dps", "linear_distance_mm",
                                                                  "linear_speed_um_s", "free_duration_s", "scan_trim_extra_ms", "stage_device",
-                                                                 "wavelength_range_nm", "camera_profile_folder"}
+                                                                 "wavelength_range_nm", "camera_profile_folder",
+                                                                 "record_storage", "record_slot_policy",
+                                                                 "record_lock_policy", "record_max_locked_mib",
+                                                                 "record_block_mib", "record_margin"}
     target_temperature = data.get("target_temperature_c")
     stage_defaults = StageConfig()
+    processing_defaults = ProcessingConfig()
     if missing:
         raise ValueError(f"Missing configuration fields: {sorted(missing)}")
 
@@ -117,6 +121,12 @@ def load_app_config(path: str | None = None) -> AppConfig:
         profile_timing=bool(data.get("profile_timing", True)),
         saturation_tracking=bool(data.get("saturation_tracking", False)),
         wavelength_range_nm=parse_wavelength_ranges(data.get("wavelength_range_nm")),
+        record_storage=str(data.get("record_storage", processing_defaults.record_storage)).lower(),
+        record_slot_policy=str(data.get("record_slot_policy", processing_defaults.record_slot_policy)).lower(),
+        record_lock_policy=str(data.get("record_lock_policy", processing_defaults.record_lock_policy)).lower(),
+        record_max_locked_mib=float(data.get("record_max_locked_mib", processing_defaults.record_max_locked_mib)),
+        record_block_mib=float(data.get("record_block_mib", processing_defaults.record_block_mib)),
+        record_margin=float(data.get("record_margin", processing_defaults.record_margin)),
     )
 
     profiles = Path(config.camera_profile_folder)
@@ -129,6 +139,16 @@ def load_app_config(path: str | None = None) -> AppConfig:
             raise ValueError(f"{name} must be a positive number, not {value}")
     if not math.isfinite(config.scan_trim_extra_ms) or config.scan_trim_extra_ms < 0:
         raise ValueError(f"scan_trim_extra_ms must be zero or more, not {config.scan_trim_extra_ms}")
+    from modules.acquisition.frame_store import LOCK_POLICIES, SLOT_POLICIES, STORAGE_MODES
+    for name, allowed in (("record_storage", STORAGE_MODES), ("record_slot_policy", SLOT_POLICIES),
+                          ("record_lock_policy", LOCK_POLICIES)):
+        if getattr(config, name) not in allowed:
+            raise ValueError(f"{name} must be one of {', '.join(allowed)}, not {getattr(config, name)!r}")
+    for name in ("record_max_locked_mib", "record_block_mib", "record_margin"):
+        value = getattr(config, name)
+        if not math.isfinite(value) or value < 0 or (name == "record_block_mib" and value <= 0):
+            raise ValueError(f"{name} must be {'a positive' if name == 'record_block_mib' else 'zero or a'} "
+                             f"number, not {value}")
     if config.stage_type not in STAGE_TYPES:
         raise ValueError(f"stage_type must be one of {', '.join(STAGE_TYPES)}, not {config.stage_type!r}")
     if not (math.isfinite(config.free_duration_s)

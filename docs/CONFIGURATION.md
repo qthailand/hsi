@@ -32,6 +32,18 @@ config/processing.json: orientation, spectral resolution (bin width) and RGB tar
   spectrogram stays full sensor and the cube's wavelength list gives the kept bands. Missing,
   {} or null = the full calibrated range. Set it with the Wavelength Range box in the Scan
   window (saved for the next start only by main.py, and only after a change you made).
+  Scan frame storage (all optional; docs/frame_storage.md):
+  record_storage: "preallocated" (default: RAM reserved, touched and locked before the stage
+  moves; Start shows "Preparing memory..." and Stop cancels it) or "dynamic" (one new array per
+  frame, the earlier recorder, kept for A/B comparison).
+  record_slot_policy: "strict" (default; no free slot = the scan stops and is kept as
+  incomplete) or "best_effort" (that frame is allocated and counted as late).
+  record_lock_policy: "preferred" (default; lock against swap what the limits allow, warn about
+  the rest), "required" (a scan that cannot be locked does not start; for production after the
+  stress test) or "off". record_max_locked_mib: most a scan may lock, 0 = half of the RAM; on
+  Linux RLIMIT_MEMLOCK (ulimit -l, systemd LimitMEMLOCK=) lowers it.
+  record_block_mib: smallest block, default 64 (a block holds at least 1 s of frames).
+  record_margin: frames reserved beyond the expected scan time, default 0.10 (at least 1 s).
 config/dark.json: capture frame count (darks are stored in the camera profile's dark/).
 config/smile.json: empty (smile models are stored in the camera profile's smile/).
 config/wavelength_base.json: base slope/intercept when no profile is selected (an older

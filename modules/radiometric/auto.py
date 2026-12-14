@@ -281,10 +281,9 @@ def memory_problem(shape: Sequence[int], available: Optional[int] = None) -> Opt
     """
     need = int(np.prod([int(n) for n in shape], dtype=np.int64)) * 4
     if available is None:
-        try:
-            import psutil
-            available = int(psutil.virtual_memory().available)
-        except Exception:
+        from modules.acquisition.memory_guard import available_bytes
+        available = available_bytes()          # psutil, else /proc/meminfo (Jetson without psutil)
+        if available is None:
             return None
     if need > MEMORY_SHARE * available:
         return (f"not enough free memory for the reflectance cube ({need / 2 ** 30:.1f} GB needed, "

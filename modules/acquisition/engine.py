@@ -86,6 +86,8 @@ from modules.spectral_processing import LambdaBinner
 from modules.saturation_mask import scan_summary
 from modules.saturation_profile import ProfileLevelSource
 
+from . import memory_guard
+from .frame_store import format_memory_report
 from .profiler import StageProfiler
 from .recorder import ScanRecorder
 from .saturation_measure import RawTap
@@ -206,6 +208,10 @@ class AcquisitionEngine:
     _bin_in_flight = False          # bin request taken by the worker, until its outcome is sent
     _saturation_tracker = None      # SaturationTracker (None in engines built with __new__)
     _raw_tap = None                 # saturation_measure.RawTap a saturation measurement waits on
+    _frame_id = None                # camera frame number of the frame being processed (None = unknown)
+    _record_layout = None           # (binned shape, keystone rows, raw shape, raw dtype) of the last frame
+    _memory_at_arm = None           # memory_guard.counters() when recording was armed
+    last_memory_report: dict = {}   # the Scan memory figures of the last take_recorded_frames
 
     def __init__(self, backend, config=None, sink: AcquisitionSink | None = None, profile: bool = True):
         self.backend = backend
@@ -345,6 +351,7 @@ class AcquisitionEngine:
             with self._lock:
                 if not self.recorder.enabled:
                     self._armed_ns = time.perf_counter_ns()
+                    self._memory_at_arm = memory_guard.counters()
                     tracker = getattr(self, '_saturation_tracker', None)   # absent on stand-in engines
                     if tracker is not None:
                         tracker.start_scan()
@@ -361,6 +368,40 @@ class AcquisitionEngine:
     def recorded_count(self) -> int:
         """Frames recorded so far."""
         return self.recorder.count()
+
+    # ── preallocated recording ────────────────────────────
+
+    def prepare_recording(self, storage) -> None:
+        """Hand storage prepared for the next recording to the recorder
+        (``frame_store.PreparedStorage``; ``None`` drops it). Any thread; before
+        :meth:`set_recording` arms."""
+        prepare = getattr(self.recorder, 'prepare', None)
+        if prepare is None:
+            if storage is not None:
+                storage.close()
+            return
+        prepare(storage)
+
+    def recording_layout(self) -> dict | None:
+        """What a recording of the current frames needs, from the last processed frame:
+        ``binned_shape`` (full height, before the keystone crop), ``rows`` (the ``(start, stop)``
+        rows kept), ``raw_shape`` and ``raw_dtype``; ``None`` before the first frame."""
+        layout = self._record_layout
+        if layout is None:
+            return None
+        (height, bins), (top, bottom), raw_shape, raw_dtype = layout
+        return {'binned_shape': (int(height), int(bins)), 'rows': (int(top), int(height) - int(bottom)),
+                'raw_shape': tuple(int(n) for n in raw_shape), 'raw_dtype': raw_dtype}
+
+    def frame_rate_estimate(self):
+        """``(hz, source)``: the camera's reported frame rate (``'reported'``), else the rate
+        measured between processed frames (``'measured'``); ``(None, None)`` when neither is known."""
+        ms, source = self._frame_period()
+        return (1000.0 / ms, source) if ms else (None, None)
+
+    def recording_stop_reason(self):
+        """Why the current recording stopped itself (the storage was full), or ``None``."""
+        return getattr(self.recorder, 'stop_reason', None)
 
     def live_recorded_frames(self) -> list:
         """The list the current recording appends to, for a live cube preview (by reference).
@@ -398,6 +439,7 @@ class AcquisitionEngine:
                        motion_start_ns if reference_ns is None else reference_ns)
         self._log_line_rate()
         self._log_saturation()
+        self._log_memory()
         return frames
 
     def take_recorded_saturation(self) -> list:
@@ -505,6 +547,22 @@ class AcquisitionEngine:
             info['camera_hz'] = float(camera_hz)
         return info
 
+    def _log_memory(self):
+        """The ``Scan memory:`` line: storage, recorder latency, faults and swap of the recording."""
+        report = dict(getattr(self.recorder, 'last_storage_report', None) or {})
+        before = self._memory_at_arm
+        self._memory_at_arm = None
+        report['counters'] = memory_guard.delta(before, memory_guard.counters()) if before is not None else {}
+        self.last_memory_report = report
+        try:
+            logger.info('Scan memory: %s', format_memory_report(report))
+        except Exception:
+            logger.debug('Scan memory report failed', exc_info=True)
+
+    def memory_report(self) -> dict:
+        """The figures of the ``Scan memory:`` line of the last :meth:`take_recorded_frames`."""
+        return dict(self.last_memory_report)
+
     def _log_line_rate(self):
         """The ``Scan line rate:`` line that follows ``Scan trim:`` (the kept frames only)."""
         info = self.line_rate_info()
@@ -513,9 +571,11 @@ class AcquisitionEngine:
             return
         camera_hz = info.get('camera_hz')
         missing = info.get('frames_missing')
-        logger.info('Scan line rate: %.3f Hz from %s over %d frames%s%s',
+        by_id = info.get('frames_missing_by_id')
+        logger.info('Scan line rate: %.3f Hz from %s over %d frames%s%s%s',
                     info['line_rate_hz'], info['line_rate_source'], info['frames'],
                     '' if missing is None else f', {missing} missing',
+                    '' if by_id is None else f', {by_id} missing by frame id',
                     '' if not camera_hz else
                     f' (camera reports {camera_hz:.3f} Hz: {100.0 * info["line_rate_hz"] / camera_hz:.1f}%)')
 
@@ -1444,8 +1504,10 @@ class AcquisitionEngine:
         """Count frames the camera sent but the loop never received; return the frame's camera time."""
         info = getattr(self.backend, 'last_frame_info', None)
         if not info:
+            self._frame_id = None
             return None
         stamp, frame_id = info
+        self._frame_id = frame_id if isinstance(frame_id, int) else None
         if isinstance(frame_id, int):
             last, self._last_frame_id = self._last_frame_id, frame_id
             # IDs restart with every AcquisitionStart and wrap: only count forward gaps.
@@ -1718,46 +1780,67 @@ class AcquisitionEngine:
                 else:
                     binner = self._ensure_binner(frame.shape[1])
                     wanted = self._take_stage_request()
+                    # A recording into prepared storage opens one transaction per frame: its slots
+                    # are reserved now, the binned frame is written straight into one, and the
+                    # whole frame is published (commit) or dropped (abort) together.
+                    preallocated = getattr(self.recorder, 'preallocated', False)
+                    tx = self.recorder.begin(stamp, self._keep_spectrogram) if preallocated else None
                     try:
-                        correction = self.backend if self._shared_preprocessing else self._passthrough_dark
-                        calibration = self._active_calibration()
-                        # On a GPU backend correction and binning stay on the device; the
-                        # unbinned image is downloaded only for a processed-frame request.
-                        emit_frame, corrected, grabbed = self._preprocessor.process_binned(
-                            frame, correction, binner, calibration=calibration,
-                            inverted=self._raw_inverted,
-                            snapshot=self._snapshot_requested() or 'dark' in wanted,
-                            full=bool(wanted & {'geometry', 'valid'}), profiler=prof)
-                        # this frame's snapshot, now: the saturation ceiling below may run
-                        # process_binned again on a synthetic frame and replace last_prepared
-                        prepared = self._preprocessor.last_prepared
-                        if grabbed is not None:
-                            self._publish_snapshot_if_requested(grabbed, raw=frame)
-                    except Exception as exc:
-                        self._report_corrections(frame, smile_error=True)
-                        self.sink.error(str(exc))
-                        break
-                    self._report_corrections(frame)
-                    # rows the keystone filled from outside the sensor are left out, as the smile
-                    # border bands are (the snapshot for calibration keeps the full sensor frame)
-                    emit_frame = crop_keystone_rows(emit_frame, calibration)
-                    if wanted:
                         try:
-                            self._publish_frame_stages(wanted, frame, grabbed, corrected, emit_frame,
-                                                       calibration, binner)
-                        except Exception:              # a saved frame is a convenience: keep running
-                            logger.exception("Could not copy the frame stages %s", sorted(wanted))
-                    self._update_saturation_ceiling(frame, correction, dark_capture=False)
-                    saturation = None
-                    if tracker is not None:
-                        # the dark snapshot, switch, orientation and model this frame was corrected
-                        # with; the basic count is the mask's fast path (the frame is not read again)
-                        saturation = tracker.track(frame, prepared, binner,
-                                                   keystone_row_margin(calibration, frame.shape[0]), prof,
-                                                   counts=raw_count)
-                    # transform() allocates a new array per call, so it is safe to keep
-                    recorded = self.recorder.offer(emit_frame, frame, self._keep_spectrogram, stamp,
-                                                   saturation=saturation, raw_count=raw_count)
+                            correction = self.backend if self._shared_preprocessing else self._passthrough_dark
+                            calibration = self._active_calibration()
+                            # On a GPU backend correction and binning stay on the device; the
+                            # unbinned image is downloaded only for a processed-frame request.
+                            emit_frame, corrected, grabbed = self._preprocessor.process_binned(
+                                frame, correction, binner, calibration=calibration,
+                                inverted=self._raw_inverted,
+                                snapshot=self._snapshot_requested() or 'dark' in wanted,
+                                full=bool(wanted & {'geometry', 'valid'}), profiler=prof,
+                                out=None if tx is None else tx.binned_out)
+                            # this frame's snapshot, now: the saturation ceiling below may run
+                            # process_binned again on a synthetic frame and replace last_prepared
+                            prepared = self._preprocessor.last_prepared
+                            if grabbed is not None:
+                                self._publish_snapshot_if_requested(grabbed, raw=frame)
+                        except Exception as exc:
+                            self._report_corrections(frame, smile_error=True)
+                            self.sink.error(str(exc))
+                            break
+                        self._report_corrections(frame)
+                        rows = keystone_row_margin(calibration, frame.shape[0])
+                        # what a recording of this frame needs (frame_store.RecordingPlan)
+                        self._record_layout = (emit_frame.shape, rows, frame.shape, frame.dtype.str)
+                        # rows the keystone filled from outside the sensor are left out, as the smile
+                        # border bands are (the snapshot for calibration keeps the full sensor frame)
+                        emit_frame = crop_keystone_rows(emit_frame, calibration)
+                        if wanted:
+                            try:
+                                self._publish_frame_stages(wanted, frame, grabbed, corrected, emit_frame,
+                                                           calibration, binner)
+                            except Exception:              # a saved frame is a convenience: keep running
+                                logger.exception("Could not copy the frame stages %s", sorted(wanted))
+                        self._update_saturation_ceiling(frame, correction, dark_capture=False)
+                        saturation = None
+                        if tracker is not None:
+                            # the dark snapshot, switch, orientation and model this frame was corrected
+                            # with; the basic count is the mask's fast path (the frame is not read again)
+                            saturation = tracker.track(frame, prepared, binner, rows, prof, counts=raw_count)
+                        processing_ns = int((time.perf_counter() - read_done) * 1e9)
+                        if tx is not None:
+                            recorded = self.recorder.commit(tx, emit_frame, frame, saturation=saturation,
+                                                            raw_count=raw_count, stamp=stamp,
+                                                            frame_id=self._frame_id, processing_ns=processing_ns)
+                            tx = None
+                        elif preallocated:
+                            recorded = False            # before the steady window, or the storage is full
+                        else:
+                            # transform() allocates a new array per call, so it is safe to keep
+                            recorded = self.recorder.offer(emit_frame, frame, self._keep_spectrogram, stamp,
+                                                           saturation=saturation, raw_count=raw_count,
+                                                           frame_id=self._frame_id, processing_ns=processing_ns)
+                    finally:
+                        if tx is not None:              # processing failed: the frame is not recorded
+                            self.recorder.abort(tx)
                     if tracker is not None:
                         tracker.note_frame((time.perf_counter() - read_done) * 1000.0, bool(recorded))
 

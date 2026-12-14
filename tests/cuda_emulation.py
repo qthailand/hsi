@@ -41,7 +41,10 @@ class GpuMat:
     def upload(self, array, stream=None):
         self.data = np.array(array, copy=True)
 
-    def download(self, stream=None):
+    def download(self, stream=None, dst=None):
+        if dst is not None and dst.shape == self.data.shape and dst.dtype == self.data.dtype:
+            dst[...] = self.data                             # OpenCV writes into a matching dst
+            return dst
         return np.array(self.data, copy=True)
 
     def convertTo(self, rtype, stream=None, dst=None):
@@ -137,7 +140,12 @@ def fake_cv2():
 class DeviceArray(np.ndarray):
     """``cupy.ndarray`` stand-in: a NumPy array with ``get``/``set``."""
 
-    def get(self):
+    def get(self, out=None):
+        if out is not None:                                  # cupy: same shape/dtype, C-contiguous
+            if out.shape != self.shape or out.dtype != self.dtype or not out.flags.c_contiguous:
+                raise ValueError("out does not match")
+            out[...] = self.view(np.ndarray)
+            return out
         return np.array(self, copy=True).view(np.ndarray)
 
     def set(self, array):

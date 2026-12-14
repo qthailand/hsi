@@ -259,3 +259,23 @@ def test_opencv_frame_waits_on_its_stream_once_and_reuses_buffers(emulated):
     gpu.process_binned(*args, binner, False, _Silent())
     assert Stream.waits - before == 1                                  # one host wait per frame
     assert all(gpu._buffers[name][1] is mat for name, mat in buffers.items())   # no reallocation
+
+
+@pytest.mark.parametrize('backend', ['cupy_cuda', 'opencv_cuda'])
+def test_gpu_process_binned_downloads_into_a_recording_slot(emulated, backend):
+    """process_binned(out=slot): the GPU writes the binned frame into the slot, bit for bit as
+    without it; a slot of another shape is left alone (the frame comes back as a new array)."""
+    frame, processor = fixture()
+    model = Calibration(frame.shape, 'linear')
+    binner = binner_for(frame.shape[1], m=0.71)
+    gpu = (cupy_cuda.CuPyCUDABackend if backend == 'cupy_cuda' else opencv_cuda.OpenCVCUDABackend)(0)
+    args = (frame, processor._dark_mean, processor, True, False, model, False)
+    plain, _, _ = gpu.process_binned(*args, binner, False, _Silent())
+    slot = np.zeros_like(plain)
+    binned, _, _ = gpu.process_binned(*args, binner, False, _Silent(), out=slot)
+    assert binned is slot
+    np.testing.assert_array_equal(slot, plain)
+    wrong = np.zeros((plain.shape[0] - 1, plain.shape[1]), np.uint16)
+    other, _, _ = gpu.process_binned(*args, binner, False, _Silent(), out=wrong)
+    assert other is not wrong and not wrong.any()
+    np.testing.assert_array_equal(other, plain)

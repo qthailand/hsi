@@ -63,6 +63,21 @@ class ProcessingConfig:
         wavelength_range_nm: Recorded wavelength range per camera backend,
             ``{backend: (lo_nm, hi_nm)}`` (see :func:`parse_wavelength_ranges`); a backend
             without an entry records the full calibrated range.
+        record_storage: ``"preallocated"`` (scan frames go into RAM reserved, touched and
+            locked before the stage moves; ``modules.acquisition.frame_store``) or
+            ``"dynamic"`` (one new array per frame: the earlier recorder, kept as the A/B
+            baseline).
+        record_slot_policy: ``"strict"`` (no free slot: the scan stops and is kept as
+            incomplete) or ``"best_effort"`` (that frame is allocated and counted as late).
+        record_lock_policy: ``"preferred"`` (lock against swap what the limits allow, warn
+            about the rest), ``"required"`` (a scan that cannot be locked does not start) or
+            ``"off"``.
+        record_max_locked_mib: Most memory one scan may lock (MiB); 0 = half of the RAM.
+            ``RLIMIT_MEMLOCK`` (``ulimit -l``) lowers it further on Linux.
+        record_block_mib: Smallest block of reserved memory (MiB); a block always holds at
+            least one second of frames.
+        record_margin: Frames reserved beyond the expected scan time, as a share of it (at
+            least one second of frames).
     """
 
     m: float = 0.2903
@@ -76,3 +91,9 @@ class ProcessingConfig:
     profile_timing: bool = True
     saturation_tracking: bool = False
     wavelength_range_nm: dict = field(default_factory=dict, repr=False)   # the 'Loaded config' log stays as before
+    record_storage: str = "preallocated"
+    record_slot_policy: str = "strict"
+    record_lock_policy: str = "preferred"
+    record_max_locked_mib: float = 0.0
+    record_block_mib: float = 64.0
+    record_margin: float = 0.10

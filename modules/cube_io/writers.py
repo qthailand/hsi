@@ -78,6 +78,10 @@ SCAN_HEADER_FIELDS = (
     ('line_rate_hz', 'line rate measured (Hz)', float),
     ('line_rate_source', 'line rate source', str),    # 'camera timestamps' or 'host time'
     ('frames_missing', 'frames missing (estimated)', int),      # camera timestamps only
+    ('frames_missing_by_id', 'frames missing (frame id)', int),  # forward gaps of the camera frame ids
+    # the scan stopped short (frame storage full, strict policy): the cube holds the frames before
+    ('scan_incomplete', 'scan incomplete', bool),
+    ('scan_incomplete_reason', 'scan incomplete reason', str),
     ('camera_bin', 'camera bin', int),
     ('resolution_nm', 'spectral bin width (nm)', float),
     ('dark_corrected', 'dark corrected', bool),

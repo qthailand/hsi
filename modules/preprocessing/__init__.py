@@ -296,7 +296,7 @@ class PreprocessingRuntime:
             return self._cpu.process(*args, profiler)
 
     def process_binned(self, frame, dark_processor, binner, calibration=None, inverted=False,
-                       snapshot=False, full=False, profiler=None):
+                       snapshot=False, full=False, profiler=None, out=None):
         """Correct one sensor frame and lambda-bin it.
 
         Args:
@@ -304,12 +304,16 @@ class PreprocessingRuntime:
                 As for :meth:`process`.
             binner: Fitted ``LambdaBinner`` (``binner.v_ == frame.shape[1]``).
             full: Also return the corrected, unbinned image.
+            out: Optional ``(slit, n_bins)`` uint16 C-contiguous array the binned frame is
+                written into (a recording slot): a GPU backend downloads into it, the CPU
+                path copies into it. Used only when its shape and dtype fit; the caller
+                checks whether ``binned is out``.
 
         Returns:
             tuple: ``(binned, output, grabbed)``: ``binned`` is the
-            ``(slit, n_bins)`` uint16 result of ``binner.transform``; ``output``
-            is ``None`` unless ``full``; ``grabbed`` is ``None`` unless
-            ``snapshot``.  All are new arrays owned by the caller.
+            ``(slit, n_bins)`` uint16 result of ``binner.transform`` (``out`` itself when it
+            was written); ``output`` is ``None`` unless ``full``; ``grabbed`` is ``None``
+            unless ``snapshot``.  All but ``out`` are new arrays owned by the caller.
 
         Raises:
             ValueError: as for :meth:`process`, or the binner was fitted for
@@ -333,7 +337,11 @@ class PreprocessingRuntime:
             with profiler.time('preprocess'):
                 try:
                     self._check_gpu_input(frame, calibration)
-                    binned, output, grabbed = self._backend.process_binned(*args, binner, bool(full), profiler)
+                    if out is not None and _fits(out, (frame.shape[0], int(binner.n_bins))):
+                        binned, output, grabbed = self._backend.process_binned(
+                            *args, binner, bool(full), profiler, out=out)
+                    else:
+                        binned, output, grabbed = self._backend.process_binned(*args, binner, bool(full), profiler)
                     key = self._key(args, id(binner), bool(full))
                     if key != self._validated:
                         reference, reference_grab = self._cpu.process(*args, _NoProfiler())
@@ -350,7 +358,15 @@ class PreprocessingRuntime:
             output, grabbed = self._cpu.process(*args, profiler)
         with profiler.time('bin'):
             binned = _bin(binner, output)
+            if out is not None and _fits(out, binned.shape):
+                np.copyto(out, binned)
+                binned = out
         return binned, (output if full else None), grabbed
+
+def _fits(out, shape) -> bool:
+    """Whether ``out`` can take a ``shape`` uint16 binned frame in place."""
+    return (isinstance(out, np.ndarray) and out.shape == tuple(shape) and out.dtype == np.uint16
+            and out.flags.c_contiguous and out.flags.writeable)
 
 def _bin(binner, image):
     return binner.transform(image.reshape(1, *image.shape))[0]

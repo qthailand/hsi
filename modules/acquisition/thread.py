@@ -24,13 +24,76 @@ import math
 import threading
 import time
 
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 
 from .engine import AcquisitionEngine, AcquisitionSink, MIN_FRAME_INTERVAL
 
 logger = logging.getLogger(__name__)
 
 MAX_GUI_DUTY = 0.5   # share of the GUI thread the live display may use; the rest stays free
+
+
+class MemoryPreparation(QObject):
+    """Prepare a scan's frame storage off the GUI thread
+    (:func:`modules.acquisition.frame_store.prepare_storage`).
+
+    Create it on the GUI thread and connect its signals there: they are emitted from a worker
+    thread and arrive queued. Exactly one of ``ready``, ``failed`` or ``cancelled`` follows
+    :meth:`start`. A receiver that no longer wants the storage ``ready`` brings must close it.
+
+    Signals:
+        progress(done_bytes, total_bytes): after each block.
+        ready(storage): a ``frame_store.PreparedStorage``.
+        failed(message): the memory could not be prepared.
+        cancelled(): :meth:`cancel` was called before it finished.
+    """
+
+    progress = pyqtSignal(object, object)
+    ready = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, plan, allocator=None):
+        super().__init__()
+        self.plan = plan
+        self._allocator = allocator
+        self._cancel = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="frame-store-prepare", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def cancel(self) -> None:
+        """Stop at the next 8 MiB; the blocks prepared so far are let go."""
+        self._cancel.set()
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    def wait(self, timeout: float = 2.0) -> bool:
+        """Wait for the worker to end; True when it has."""
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def _run(self) -> None:
+        from .frame_store import PreparationCancelled, prepare_storage
+        try:
+            storage = prepare_storage(self.plan, cancel=self._cancel, allocator=self._allocator,
+                                      progress=lambda done, total: self.progress.emit(done, total))
+        except PreparationCancelled:
+            self.cancelled.emit()
+            return
+        except Exception as exc:
+            logger.exception("Frame storage could not be prepared")
+            self.failed.emit(str(exc))
+            return
+        if self._cancel.is_set():
+            storage.close()
+            self.cancelled.emit()
+            return
+        self.ready.emit(storage)
 
 
 class _SignalSink(AcquisitionSink):

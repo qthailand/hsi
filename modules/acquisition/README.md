@@ -197,6 +197,22 @@ if outcome.kind == "cube":                   # also "empty", "reference", "refer
   stored as `float32(frame) * factors` (a new array, outside the lock); the offered frame (displayed,
   sharpness) is not changed. The factors are latched for the whole recording; a frame of another
   shape is recorded in counts and noted in `factor_error`.
+  Preallocated recordings (`record_storage = "preallocated"`, the default): `prepare(storage)` hands over
+  a `frame_store.PreparedStorage` that the next arming consumes; the worker then records each frame as
+  one transaction, `begin(stamp, keep_raw)` -> write into `tx.binned_out` (`process_binned(out=...)`)
+  -> `commit(tx, frame, raw, saturation=, raw_count=, stamp=, frame_id=)` or `abort(tx)`. A disarm or
+  re-arm meanwhile drops the whole frame; slots are never reused; committed frames are read-only views.
+  No free slot: `strict` stops the recording (`stop_reason`; the controller keeps the scan as
+  incomplete), `best_effort` allocates that frame (`late_frames`). `take_frames` also closes the storage
+  (unlock, deferred close) and fills `last_storage_report` (blocks, lock status, recorder latency
+  p50..max, also while a block was being added). `offer` stays the dynamic A/B baseline.
+* `frame_store` (RAM-resident storage, see `docs/frame_storage.md`): `make_plan`, `estimate_memory`,
+  `capacity_problem`, `max_seconds`, `with_budget`, `prepare_storage(plan, cancel=, progress=)`,
+  `PreparedStorage`, `FrameStore`, `LocalBlockAllocator` (anonymous `mmap`, no file), `REGISTRY`
+  (mappings alive), `LockBudget` (`mlock` / `VirtualLock`). `memory_guard`: `memlock_limit`,
+  `swap_info`, `counters` (faults, swap in/out, `VmLck`), `gpu_memory`. Engine: `prepare_recording`,
+  `recording_layout`, `recording_stop_reason`, `memory_report`; the `Scan memory:` log line follows
+  `Scan saturation:`. `thread.MemoryPreparation`: background preparation with queued signals.
 * `ScanSession`: `begin`, `finish`, `fail`, `set_error`, `start_reference_preview`,
   `cancel_reference_preview`, `add_reference_column`.
 * `CorrectionStatusDisplay(parent=None)`: `.dark`, `.smile`, `update_status(status)`;

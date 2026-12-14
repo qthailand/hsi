@@ -1,4 +1,6 @@
 """Resident CuPy uint16 pipeline with cached maps, sparse hot-pixel repair and lambda binning."""
+import logging
+
 import numpy as np
 from .maps import prepare_maps, horizontal_table, remap_table, moves_rows
 from .timing import CudaEventTimer, stage_timer
@@ -10,6 +12,15 @@ except Exception as exc:      # optional dependency: CPU-only machines have no (
     _CUPY_ERROR = exc
 else:
     _CUPY_ERROR = None
+
+_out_warned = []
+
+
+def _warn_out_once(exc):
+    """Log once that ``get(out=...)`` was refused (the frame is then downloaded as before)."""
+    if not _out_warned:
+        _out_warned.append(True)
+        logging.getLogger(__name__).warning("CuPy get(out=) refused (%s): downloading into a new array", exc)
 
 # Fixed-point remap with OpenCV's float tables: ``taps`` columns x ``vtaps`` rows.
 # vtaps == 1: horizontal Smile (integer rows), weights (32, taps) indexed by fx.
@@ -195,7 +206,8 @@ class CuPyCUDABackend:
             timer.report(profiler)
             return output, grabbed
 
-    def process_binned(self, frame, dark, hot, enabled, inverted, calibration, snapshot, binner, full, profiler):
+    def process_binned(self, frame, dark, hot, enabled, inverted, calibration, snapshot, binner, full, profiler,
+                       out=None):
         """``process`` followed by lambda binning on the device.
 
         Args:
@@ -203,11 +215,13 @@ class CuPyCUDABackend:
                 As for :meth:`process`.
             binner: Fitted ``LambdaBinner`` (``iL``, ``iR``, ``w``, ``n_bins``).
             full: Also download the corrected, unbinned image.
+            out: Optional host ``(slit, n_bins)`` uint16 C-contiguous array to download the
+                binned frame into (``get(out=...)``: synchronous, the data is there on return).
 
         Returns:
             tuple: ``(binned, output, grabbed)`` host arrays owned by the caller;
-            ``binned`` is ``(slit, n_bins)`` uint16, ``output`` is ``None``
-            unless ``full``, ``grabbed`` is ``None`` unless ``snapshot``.
+            ``binned`` is ``(slit, n_bins)`` uint16 (``out`` when given and it fits), ``output``
+            is ``None`` unless ``full``, ``grabbed`` is ``None`` unless ``snapshot``.
         """
         cp = self.cp
         with cp.cuda.Device(self.device_id), profiler.time('gpu_preprocess'):
@@ -225,7 +239,15 @@ class CuPyCUDABackend:
                              (self._output, self._binned, self._left, self._right, self._count,
                               np.int32(h), np.int32(w), np.int32(bins)))
             timer.mark(5)
-            binned = self._binned.get()
+            binned = None
+            if (out is not None and out.shape == self._binned.shape and out.dtype == np.uint16
+                    and out.flags.c_contiguous):
+                try:
+                    binned = self._binned.get(out=out)
+                except (TypeError, ValueError) as exc:     # never let the slot turn the GPU off
+                    _warn_out_once(exc)
+            if binned is None:
+                binned = self._binned.get()
             output = self._output.get() if full else None
             timer.mark(6)
             timer.report(profiler)

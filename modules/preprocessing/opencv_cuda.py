@@ -98,7 +98,8 @@ class OpenCVCUDABackend:
             timer.report(profiler)
             return host, grabbed
 
-    def process_binned(self, frame, dark, hot, enabled, inverted, calibration, snapshot, binner, full, profiler):
+    def process_binned(self, frame, dark, hot, enabled, inverted, calibration, snapshot, binner, full, profiler,
+                       out=None):
         """``process`` followed by lambda binning on the device.
 
         Args:
@@ -120,7 +121,14 @@ class OpenCVCUDABackend:
             output, grabbed = self._correct(frame, dark, hot, enabled, inverted, calibration, snapshot, timer)
             binned = self._bin(output, binner, frame.shape)
             timer.mark(5)
-            binned = binned.download(self._stream)
+            device, binned = binned, None
+            if out is not None and out.dtype == np.uint16 and out.flags.c_contiguous:
+                try:
+                    binned = device.download(self._stream, out)    # written into the recording slot
+                except (TypeError, ValueError, cv2.error):
+                    binned = None                                  # the plain download below
+            if binned is None:
+                binned = device.download(self._stream)
             full_output = output.download(self._stream) if full else None
             self._stream.waitForCompletion()
             timer.mark(6)
