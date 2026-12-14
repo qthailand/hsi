@@ -342,11 +342,11 @@ def test_render_worker_keeps_columns_when_the_list_is_cut_at_the_end():
     live = [frame(i) for i in range(5)]
     worker.set_frames(live)
     worker._tick()
-    cache = worker._raw
+    cache = worker._small
     worker.set_frames(live[:3])                                        # trimmed cube list, same frames
     worker._tick()
-    assert widths == [5, 3] and worker._raw is cache and worker._filled == 3
-    assert worker._vmax == 2.0                                         # normalised over what is left
+    assert widths == [5, 3] and worker._small is cache and worker._filled == 3
+    assert worker.full_image()[0, :, 0].tolist() == [0.0, 0.5, 1.0]   # normalised over what is left
 
 
 def test_render_worker_redraws_when_the_start_was_cut():
@@ -356,7 +356,46 @@ def test_render_worker_redraws_when_the_start_was_cut():
     worker._tick()
     worker.set_frames(live[2:])
     worker._tick()
-    assert widths == [5, 3] and worker._vmin == 2.0                    # rendered again from the new first frame
+    assert widths == [5, 3] and worker._small[0, 0, 0] == 2.0           # rendered again from the new first frame
+
+
+def test_render_worker_display_stays_bounded_and_equals_one_full_render(monkeypatch):
+    import modules.cube_preview.render as render
+    monkeypatch.setattr(render, "DISPLAY_MAX_COLUMNS", 4)
+    grown, grown_widths = render_worker()
+    shown = []
+    grown.rgb_ready.connect(lambda rgb, h, w: shown.append(rgb))
+    live = []
+    grown.set_frames(live)
+    for i in range(11):                                                # lines arrive a few per tick
+        live.append(frame(i))
+        if i % 3 == 2 or i == 10:
+            grown._tick()
+    once, _ = render_worker()
+    once.set_frames(list(live))
+    once._tick()
+    assert render.display_step(11) == 4 and grown_widths[-1] == 11
+    assert all(rgb.dtype == np.uint8 and rgb.shape[1] <= 4 for rgb in shown)
+    assert shown[-1].shape == (4, 3, 3)                                # ceil(11 / 4) display columns
+    means = grown._small[0, :3, 0]
+    assert np.allclose(means, [1.5, 5.5, 9.0]) and np.allclose(means, once._small[0, :3, 0])
+    full = grown.full_image()
+    assert full.shape == (4, 11, 3) and np.allclose(full[0, :, 0], np.arange(11) / 10)
+
+
+def test_render_worker_stretch_maps_percentiles_to_the_display_range():
+    worker, _ = render_worker()
+    shown = []
+    worker.rgb_ready.connect(lambda rgb, h, w: shown.append(rgb))
+    worker.set_frames([frame(i) for i in range(101)])
+    worker.set_stretch(0.1, 0.9)
+    worker._tick()
+    row = shown[-1][0, :, 0].astype(int)
+    assert row[:11].tolist() == [0] * 11 and row[90:].tolist() == [255] * 11
+    assert 120 <= row[50] <= 135
+    worker.set_stretch(0.0, 1.0)                                       # moved by the slider: mapped again
+    worker._tick()
+    assert shown[-1][0, 0, 0] == 0 and shown[-1][0, 100, 0] == 255 and 0 < shown[-1][0, 10, 0] < 30
 
 
 def test_preview_widget_keeps_points_and_shifts_them_with_a_cut_start():

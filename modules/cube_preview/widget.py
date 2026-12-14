@@ -49,7 +49,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
 )
 
-from modules.cube_preview.render import CubeRenderWorker
+from modules.cube_preview.render import CubeRenderWorker, apply_stretch, display_step, stretch_limits
 from modules.cube_preview.shape_check import detect_shapes, summarize_aspects
 from modules.ui_kit.range_slider import RangeSlider
 from modules.ui_kit.zoom_pan import ZoomPanMixin
@@ -126,6 +126,7 @@ class CenteredPixmapLabel(QLabel, ZoomPanMixin):
         self._init_zoom_pan()
 
         self._pixmap: QPixmap | None = None
+        self._image_size: tuple[int, int] | None = None   # (w, h) in image pixels when not the pixmap's
         self._click_points: list[tuple[int, int]] = []
         self._shape_overlays: list[tuple[np.ndarray, str]] = []
         self._shape_flagged: frozenset[int] = frozenset()
@@ -142,6 +143,8 @@ class CenteredPixmapLabel(QLabel, ZoomPanMixin):
     def _zp_image_size(self) -> tuple[int, int]:
         if self._pixmap is None or self._pixmap.isNull():
             return 0, 0
+        if self._image_size is not None:
+            return self._image_size
         return self._pixmap.width(), self._pixmap.height()
 
     def _zp_on_zoom_changed(self):
@@ -149,13 +152,17 @@ class CenteredPixmapLabel(QLabel, ZoomPanMixin):
 
     # ── public API ────────────────────────────────────────
 
-    def setPixmapScaled(self, pixmap: QPixmap):
-        """Set the pixmap to display (kept at full resolution; scaling happens on paint).
+    def setPixmapScaled(self, pixmap: QPixmap, image_size: tuple[int, int] | None = None):
+        """Set the pixmap to display (kept as given; scaling happens on paint).
 
         Args:
             pixmap: Image to show; an empty ``QPixmap`` clears the view.
+            image_size: ``(width, height)`` of the image it stands for, in the pixels that
+                clicks, dots and outlines use, when the pixmap is a reduced copy (it is
+                stretched over that size); ``None``: the pixmap's own size.
         """
         self._pixmap = pixmap
+        self._image_size = None if image_size is None else (int(image_size[0]), int(image_size[1]))
         self.update()
 
     def getPixmap(self) -> QPixmap | None:
@@ -253,8 +260,7 @@ class CenteredPixmapLabel(QLabel, ZoomPanMixin):
         # ★ zoom/pan transform
         ox, oy, sx, sy = self._zp_transform()
 
-        img_w = self._pixmap.width()
-        img_h = self._pixmap.height()
+        img_w, img_h = self._zp_image_size()
         scaled_w = int(img_w * sx)
         scaled_h = int(img_h * sy)
 
@@ -434,7 +440,10 @@ class RealtimeCubePreviewWidget(QWidget):
     grows elsewhere with :meth:`set_frame_source`; call :meth:`reset` before a
     new scan and :meth:`cleanup` when done.  The composite uses the three bands
     nearest to ``rgb_target_wavelengths`` initially; the user can drag the R/G/B
-    lines in the plot to change them.  Clicking the image plots the spectrum of that
+    lines in the plot to change them.  The render thread hands over a stretched image at
+    most ``render.DISPLAY_MAX_COLUMNS`` wide (longer scans averaged down), so each refresh
+    costs the same however long the scan; clicks, dots and outlines stay in scan lines.
+    Clicking the image plots the spectrum of that
     pixel (each click adds a curve; "Clear Spectra" removes them).  The 2..98 %
     slider stretches the display per channel; the fit button left of it resets zoom/pan
     (as a double click on the image does).  "Check Circle" / "Check Square" find every
@@ -479,9 +488,8 @@ class RealtimeCubePreviewWidget(QWidget):
         self._rgb_targets = rgb_target_wavelengths
         self._rgb_band_indices: list[int] = [0, 0, 0]
         self._suppress_line_emit = False
-        self._raw_rgb8: np.ndarray | None = None
+        self._direct_rgb: np.ndarray | None = None       # float image given to _on_rgb_ready (not the worker's)
         self._stretched_rgb8: np.ndarray | None = None   # what is shown, before the saturation overlay
-        self._shape_source: np.ndarray | None = None     # unstretched image the shape check runs on
         self._pending_click: tuple[int, int] | None = None
         self._fit_on_next_image = True   # the first image of a scan starts fitted to the canvas
         self._source: list | None = None              # list shown via set_frame_source
@@ -584,6 +592,7 @@ class RealtimeCubePreviewWidget(QWidget):
 
         self._stretch_slider = RangeSlider(low=0.02, high=0.98)
         self._stretch_slider.range_changed.connect(self._on_stretch_changed)
+        self._worker.set_stretch(self._stretch_slider.low, self._stretch_slider.high)
 
         # fit button: same as a double click on the image
         self._btn_fit = QPushButton(qta.icon("fa5b.adn", color="#e0e0e0"), "")
@@ -674,9 +683,8 @@ class RealtimeCubePreviewWidget(QWidget):
         self._bands = 0
         self._wavelengths = None
         self._current_shape = (0, 0)
-        self._raw_rgb8 = None
+        self._direct_rgb = None
         self._stretched_rgb8 = None
-        self._shape_source = None
         self._pending_click = None
         self._fit_on_next_image = True
         self._source = None
@@ -909,40 +917,14 @@ class RealtimeCubePreviewWidget(QWidget):
 
     # ── stretch ───────────────────────────────────────────
 
-    @staticmethod
-    def _sample_for_percentile(band: np.ndarray, max_samples: int = 200_000) -> np.ndarray:
-        """Return a bounded-size sample of `band` for percentile estimation.
-
-        As the pushbroom scan grows, the accumulated image gets wider every
-        frame — computing np.percentile on the full array on every new
-        frame would make per-frame cost grow with scan length (O(N) per
-        frame, O(N^2) total). A strided sample keeps the per-frame cost
-        roughly constant regardless of how long the scan has run, while
-        still giving a good percentile estimate for display stretching.
-        """
-        flat = band.ravel()
-        if flat.size <= max_samples:
-            return flat
-        step = flat.size // max_samples
-        return flat[::step]
-
     def _on_stretch_changed(self, low: float, high: float):
         self._stretch_label.setText(f"{low*100:.1f}% \u2013 {high*100:.1f}%")
-        if self._raw_rgb8 is None:
+        if self._direct_rgb is None:
+            self._worker.set_stretch(low, high)          # the worker maps its image again
             return
-        rgb8 = self._raw_rgb8
-        stretched = np.empty_like(rgb8)
-        for ch in range(3):
-            band = rgb8[:, :, ch].astype(np.float32)
-            sample = self._sample_for_percentile(band)
-            lo = np.percentile(sample, low * 100)
-            hi = np.percentile(sample, high * 100)
-            if hi <= lo:
-                hi = lo + 1.0
-            out = (band - lo) * (255.0 / (hi - lo))
-            stretched[:, :, ch] = np.clip(out, 0, 255).astype(np.uint8)
-        self._stretched_rgb8 = stretched
-        self._display_rgb(stretched)
+        image = self._direct_rgb
+        self._stretched_rgb8 = apply_stretch(image, *stretch_limits(image, low, high))
+        self._display_rgb(self._stretched_rgb8)
 
     def set_saturation_mask(self, mask: np.ndarray | None, tooltip: str = ""):
         """Offer a finished scan's clipped pixels as a layer over the preview ("Show Mask").
@@ -1001,6 +983,11 @@ class RealtimeCubePreviewWidget(QWidget):
         mask = self._saturation_mask.T            # (slit rows, lines) like the image
         if mask.shape[0] != h:
             return rgb8
+        lines = self._current_shape[1] or w
+        mask = mask[:, :lines]
+        step = display_step(lines) if w < lines else 1
+        if step > 1 and mask.shape[1]:             # one display column = ``step`` lines (as the worker)
+            mask = np.logical_or.reduceat(mask, np.arange(0, mask.shape[1], step), axis=1)
         cols = min(w, mask.shape[1])
         hit = np.zeros((h, w), dtype=bool)
         hit[:, :cols] = mask[:, :cols]
@@ -1016,23 +1003,27 @@ class RealtimeCubePreviewWidget(QWidget):
         h, w, ch = display.shape
         fmt = QImage.Format_RGB888 if ch == 3 else QImage.Format_RGBA8888
         bytes_per_line = ch * w
-        qimg = QImage(np.ascontiguousarray(display).data, w, h, bytes_per_line, fmt).copy()
-        pixmap = QPixmap.fromImage(qimg)
-        self.image_label.setPixmapScaled(pixmap)
+        display = np.ascontiguousarray(display)
+        # fromImage copies the pixels, so the QImage may borrow ``display`` (alive until then)
+        pixmap = QPixmap.fromImage(QImage(display.data, w, h, bytes_per_line, fmt))
+        ih, iw = self._current_shape
+        self.image_label.setPixmapScaled(pixmap, (iw, ih) if iw and ih else None)
 
     # ── shape check (stage-speed calibration) ─────────────
 
     def _check_shape(self, kind: str):
         """Detect every circle / square target on the displayed image and show their scores."""
         self._clear_shape_check()
-        if self._shape_source is None:
-            self.shape_label.setText("No image yet")
-            return
         QApplication.setOverrideCursor(Qt.WaitCursor)      # ~0.2 s, ~1 s on a 6000-frame scan
         try:
-            results = detect_shapes(self._shape_source, kind)
+            # full resolution and unstretched (the % stretch clips small targets and biases W/H)
+            source = self._direct_rgb if self._direct_rgb is not None else self._worker.full_image()
+            results = None if source is None else detect_shapes(source, kind)
         finally:
             QApplication.restoreOverrideCursor()
+        if source is None:
+            self.shape_label.setText("No image yet")
+            return
         if not results:
             self.shape_label.setText(f"No {kind} found")
             return
@@ -1131,17 +1122,17 @@ class RealtimeCubePreviewWidget(QWidget):
         if self._fit_on_next_image:
             self._fit_on_next_image = False
             self.image_label.zoom_fit()
-        if rgb.dtype == np.float64 or (rgb.size > 0 and rgb.max() <= 1.0):
-            rgb8 = (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
-        else:
-            rgb8 = np.clip(rgb, 0, 255).astype(np.uint8)
-        self._raw_rgb8 = rgb8.copy()
-        # the worker sends a new array every tick, so keeping a reference is safe; the shape
-        # check runs on it unstretched (the % stretch clips small targets and biases W/H)
-        self._shape_source = rgb if np.issubdtype(rgb.dtype, np.floating) else self._raw_rgb8
-        self._on_stretch_changed(
-            self._stretch_slider.low, self._stretch_slider.high,
-        )
+        if rgb.dtype == np.uint8:
+            # the worker's display image: stretched, at most DISPLAY_MAX_COLUMNS wide, a new
+            # array every tick (safe to keep)
+            self._direct_rgb = None
+            self._stretched_rgb8 = rgb
+            self._display_rgb(rgb)
+            return
+        # a full-resolution float image given directly (0..1, or 0..255): stretched here
+        rgb = np.asarray(rgb, dtype=np.float32)
+        self._direct_rgb = rgb if rgb.size == 0 or rgb.max() <= 1.0 else np.clip(rgb, 0, 255) / 255.0
+        self._on_stretch_changed(self._stretch_slider.low, self._stretch_slider.high)
 
     def _on_frames_count(self, n: int):
         self.frame_label.setText(f"Frames: {n}")
