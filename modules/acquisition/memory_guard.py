@@ -215,3 +215,23 @@ def rss_bytes():
             if len(fields) >= 2 and fields[1].isdigit():
                 return int(fields[1]) * 1024
     return None
+
+
+def trim_heap() -> bool:
+    """Give the C heap's free memory back to the operating system (glibc ``malloc_trim(0)``).
+
+    Many medium arrays allocated and freed one by one (the dynamic recorder's per-frame copies,
+    a few MB each) stay in glibc's heap after they are freed, so ``MemAvailable`` stays low
+    until the process ends. Called before a scan's memory is planned. Linux/glibc only;
+    returns True when memory was released, False otherwise (other platforms: nothing to do).
+    """
+    if not LINUX:
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        libc.malloc_trim.restype = ctypes.c_int
+        return bool(libc.malloc_trim(0))
+    except Exception:
+        return False

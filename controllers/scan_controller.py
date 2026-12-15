@@ -42,7 +42,7 @@ from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QMessageBox
 
 from modules.acquisition import ScanSession, build_raw_metadata
-from modules.acquisition import frame_store
+from modules.acquisition import frame_store, memory_guard
 from modules.acquisition.thread import MemoryPreparation
 from modules.dark import DarkFrameLibrary, select_dark, valid_temperature
 from modules.stage import StageThread
@@ -1789,7 +1789,7 @@ class ScanController:
         self._scan_temps = [] if start_temp is None else [start_temp]
         self._scan_end_reason = ""
         self.session.begin()
-        gc.collect()
+        self._release_heap("Start")
         self.win.set_recorded_count(0)
         self.win.set_line_rate(None)            # the last scan's, until this one ends
         clear_clipping = getattr(self.win, "set_scan_clipping", None)
@@ -1902,7 +1902,7 @@ class ScanController:
             if plan is not None and not problem:
                 # the last scan's frames go now, before the new blocks (the viewer keeps its cube)
                 self._show_in_cube_preview([])
-                gc.collect()
+                self._release_heap("last scan's frames let go")
                 plan, problem = self._recording_plan(factors)
         except Exception as exc:
             logger.exception("Scan memory plan failed")
@@ -1977,6 +1977,17 @@ class ScanController:
         prep.cancel()
         self._abort_scan_start(message)
         return True
+
+    @staticmethod
+    def _release_heap(reason: str) -> None:
+        """Collect garbage, then give the C heap's free memory back to the OS (glibc malloc_trim):
+        what an earlier scan freed then counts as free RAM when this one is planned."""
+        gc.collect()
+        before = memory_guard.available_bytes()
+        if memory_guard.trim_heap():
+            after = memory_guard.available_bytes()
+            if before is not None and after is not None:
+                logger.info("Memory released (%s): %.2f GB more free", reason, (after - before) / 1e9)
 
     def _abort_scan_start(self, message):
         """Undo ``start_scan`` before the stage moved (no frames recorded): back to PREVIEW."""

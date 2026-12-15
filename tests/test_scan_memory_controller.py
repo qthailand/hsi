@@ -170,3 +170,18 @@ def test_the_incomplete_marker_is_written_to_the_cube_header():
                                    "frames_missing_by_id": 3})
     text = "\n".join(lines)
     assert "scan incomplete = 1" in text and "frames missing (frame id) = 3" in text
+
+
+def test_start_gives_the_heap_back_before_planning(monkeypatch):
+    c = controller()
+    trims = []
+    monkeypatch.setattr(module.memory_guard, "trim_heap", lambda: trims.append(True) or False)
+    assert c._begin_memory_preparation([])
+    assert trims == [True]                                      # after the last scan's frames went
+    assert pump(lambda: c.launched)
+    c.preview_thread.prepared[-1].close()
+
+
+def test_trim_heap_is_harmless_where_there_is_no_glibc():
+    from modules.acquisition import memory_guard
+    assert memory_guard.trim_heap() in (True, False)
