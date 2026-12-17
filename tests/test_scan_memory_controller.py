@@ -185,3 +185,91 @@ def test_start_gives_the_heap_back_before_planning(monkeypatch):
 def test_trim_heap_is_harmless_where_there_is_no_glibc():
     from modules.acquisition import memory_guard
     assert memory_guard.trim_heap() in (True, False)
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_a_scan_refused_for_a_saves_memory_is_planned_again_only_if_the_save_is_cancelled(monkeypatch, cancelled):
+    """A save of the last raw spectrogram holds its blocks: the scan that does not fit offers to
+    cancel it (the window asks); once it let go the plan is made again, else the scan is refused."""
+    gc.collect()
+    base = fs.REGISTRY.snapshot()["mapped_bytes"]
+    held = fs.MappedBlock(380 << 20)
+    held.tag("raw")
+    holder = [held]
+    del held
+    # the machine's free memory: what is left of 400 MiB while the save holds its blocks
+    monkeypatch.setattr(fs.memory_guard, "available_bytes", lambda: (400 << 20) - (380 << 20 if holder else 0))
+    c = controller(seconds=0.5)
+    offers = []
+
+    def offer(problem, nbytes):
+        offers.append((problem, nbytes))
+        if cancelled:
+            holder.clear()                          # the save ends and lets its frames go
+        return cancelled
+
+    c.win.offer_cancel_saves = offer
+    started = c._begin_memory_preparation([])
+    assert len(offers) == 1 and "not enough free memory" in offers[0][0] and offers[0][1] >= 380 << 20
+    if cancelled:
+        assert started and c.state == c.SCANNING
+        assert pump(lambda: c.launched)
+        c.preview_thread.prepared[-1].close()
+    else:
+        assert not started and c.state == c.PREVIEW and not c.launched
+        assert c.statuses[-1].startswith("Scan not started - not enough free memory")
+    holder.clear()
+    gc.collect()
+    assert fs.REGISTRY.snapshot()["mapped_bytes"] == base
+
+
+def test_no_offer_is_made_when_no_raw_blocks_are_held(monkeypatch):
+    monkeypatch.setattr(fs.memory_guard, "available_bytes", lambda: 400 << 20)
+    c = controller(seconds=3600.0)
+    c.win.offer_cancel_saves = lambda *a: pytest.fail("nothing to cancel")
+    assert not c._begin_memory_preparation([])
+    assert c.statuses[-1].startswith("Scan not started")
+
+
+def test_no_offer_is_made_when_the_scan_fits_although_a_save_holds_blocks(monkeypatch):
+    held = fs.MappedBlock(64 << 20)
+    held.tag("raw")
+    monkeypatch.setattr(fs.memory_guard, "available_bytes", lambda: 4 << 30)
+    c = controller(seconds=0.5)
+    c.win.offer_cancel_saves = lambda *a: pytest.fail("the scan fits: nothing to cancel")
+    assert c._begin_memory_preparation([])
+    assert pump(lambda: c.launched)
+    c.preview_thread.prepared[-1].close()
+    del held
+    gc.collect()
+
+
+def test_start_asks_before_it_lets_the_last_result_go(monkeypatch):
+    """start_scan: the window's confirmation first, release_result only after it said yes."""
+    class Stop(Exception):
+        pass
+
+    for answer in (True, False):
+        c = controller(storage="dynamic")
+        c.state = c.PREVIEW
+        order = []
+        c.dark_lib = SimpleNamespace(is_collecting=False)
+        c._saturation_measuring = False
+        c._saturation_restore_problem = None
+        c.stage = None
+        c.preview_thread = SimpleNamespace(wavelength_range_pending=False, bin_pending=False)
+        c.win.confirm_discard_result = lambda action, a=answer: order.append(("confirm", action)) or a
+        c.win.release_result = lambda: order.append(("release",))
+
+        def collect():
+            order.append(("planned",))
+            raise Stop
+
+        c._collect_raw_metadata = collect
+        if answer:
+            with pytest.raises(Stop):
+                c.start_scan()
+            assert order == [("confirm", "Starting a new scan"), ("release",), ("planned",)]
+        else:
+            c.start_scan()
+            assert order == [("confirm", "Starting a new scan")]       # refused: nothing released

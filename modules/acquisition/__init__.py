@@ -8,6 +8,7 @@
 * :class:`CorrectionStatusDisplay` - Dark and Smile status cards fed from the engine's
   ``correction_status`` dict (lazy; needs PyQt5).
 * :class:`ScanRecorder` - thread-safe "record every frame" buffers.
+* :class:`FrameSequence` - a scan's raw spectrogram as its recorded frames (never stacked).
 * :class:`ScanSession` - GUI-independent scan state machine (what to do when a scan
   starts, ends or fails, including the visual-selection preview scan).
 
@@ -30,12 +31,14 @@ Example:
 """
 from .config import ProcessingConfig
 from .engine import AcquisitionEngine, AcquisitionSink
+from .frame_sequence import FrameSequence
 from .metadata import build_raw_metadata, camera_bit_info
 from .profiler import StageProfiler
 from .recorder import ScanRecorder
 from .session import ScanOutcome, ScanSession
 
 __all__ = [
+    "FrameSequence",
     "ProcessingConfig",
     "build_raw_metadata", "camera_bit_info",
     "AcquisitionEngine", "AcquisitionSink", "CameraPreviewThread", "ScanRecorder",

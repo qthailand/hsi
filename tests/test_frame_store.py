@@ -42,7 +42,9 @@ def small_plan(seconds=1.0, keep_raw=True, dtype="uint16", slot_policy=fs.SLOT_S
 def frame_data(i, rows=ROWS):
     binned = np.full((rows, BANDS), i, np.uint16)
     binned[:, 0] = np.arange(rows)
-    raw = np.full((ROWS, PIXELS), 1000 + i, np.uint16)
+    # a different value at every pixel (raw[0, 0] = 1000 + i): a flipped, rolled or transposed
+    # frame does not compare equal
+    raw = (1000 + i + 3 * np.arange(ROWS * PIXELS).reshape(ROWS, PIXELS)).astype(np.uint16)
     return binned, raw
 
 
@@ -420,13 +422,15 @@ def test_the_plan_reserves_whole_blocks_with_a_margin():
     assert plan.reserve_bytes == sum(plan.blocks(s) * plan.block_bytes(s) for s in ("record", "raw"))
 
 
-def test_capacity_counts_the_cube_the_raw_stack_and_growth():
+def test_capacity_counts_the_cube_and_growth_but_no_raw_copy():
     record, raw = layouts()
     plan = fs.make_plan(record, raw, 6.0, 121.6, block_mib=0.0)
     est = fs.estimate_memory(plan, available=10 ** 12, outstanding=0, gpu_pool=0)
     assert est.cube == plan.reserve_frames * record.frame_bytes
-    assert est.raw_stack == plan.reserve_frames * raw.frame_bytes
     assert est.growth == plan.block_bytes("record") + plan.block_bytes("raw")
+    # the raw spectrogram is handed on as its frames (FrameSequence): nothing beyond its blocks
+    assert est.total == plan.reserve_bytes + est.growth + est.cube + est.to_counts + est.temporary
+    assert "raw stack" not in est.describe()
     assert fs.capacity_problem(est) is None
     fixed = est.growth + est.to_counts + est.temporary
     allowed = (fixed + est.total) // 2                          # more than the fixed part, less than the scan
@@ -443,7 +447,7 @@ def test_a_float32_recording_counts_one_block_for_the_return_to_counts():
     record, raw = layouts(dtype="float32", keep_raw=False)
     plan = fs.make_plan(record, raw, 2.0, RATE)
     est = fs.estimate_memory(plan, available=10 ** 12, outstanding=0, gpu_pool=0)
-    assert est.to_counts == plan.block_bytes("record") and est.raw_stack == 0
+    assert est.to_counts == plan.block_bytes("record")
 
 
 # ── the engine, with a fake camera ───────────────────────────────────

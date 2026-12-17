@@ -262,6 +262,11 @@ class BlockRegistry:
     nor any view of its frames holds it. ``outstanding`` after a scan's frames were let go
     therefore shows memory still held by someone (a leak check, and what a capacity check
     cannot get back).
+
+    Each mapping is counted under a kind: the stream that took it (``record`` / ``raw``, see
+    :meth:`MappedBlock.tag`), else ``untagged``. A new scan may count only the ``record`` blocks
+    as coming back (the cube preview lets them go); ``raw`` blocks still mapped at Start are held
+    by a Spectrogram Viewer or a save of the last raw spectrogram, which keep them.
     """
 
     def __init__(self):
@@ -270,26 +275,43 @@ class BlockRegistry:
         self.mapped_blocks = 0
         self.peak_bytes = 0
         self.released_bytes = 0
+        self.by_kind: dict = {}
 
-    def track(self, mapping, nbytes: int) -> None:
+    def track(self, mapping, nbytes: int) -> list:
+        """Count ``mapping`` until it is unmapped; returns its kind cell (for :meth:`retag`)."""
+        cell = [UNTAGGED]
         with self._lock:
             self.mapped_bytes += nbytes
             self.mapped_blocks += 1
             self.peak_bytes = max(self.peak_bytes, self.mapped_bytes)
-        weakref.finalize(mapping, self._unmapped, nbytes)
+            self.by_kind[UNTAGGED] = self.by_kind.get(UNTAGGED, 0) + nbytes
+        weakref.finalize(mapping, self._unmapped, nbytes, cell)
+        return cell
 
-    def _unmapped(self, nbytes: int) -> None:
+    def retag(self, cell: list, nbytes: int, kind: str) -> None:
+        """Count a tracked mapping under ``kind`` from now on."""
+        with self._lock:
+            if cell[0] == kind:
+                return
+            self.by_kind[cell[0]] = self.by_kind.get(cell[0], 0) - nbytes
+            self.by_kind[kind] = self.by_kind.get(kind, 0) + nbytes
+            cell[0] = kind
+
+    def _unmapped(self, nbytes: int, cell: list) -> None:
         with self._lock:
             self.mapped_bytes -= nbytes
             self.mapped_blocks -= 1
             self.released_bytes += nbytes
+            self.by_kind[cell[0]] = self.by_kind.get(cell[0], 0) - nbytes
 
     def snapshot(self) -> dict:
         with self._lock:
             return {"mapped_bytes": self.mapped_bytes, "mapped_blocks": self.mapped_blocks,
-                    "peak_bytes": self.peak_bytes, "released_bytes": self.released_bytes}
+                    "peak_bytes": self.peak_bytes, "released_bytes": self.released_bytes,
+                    "mapped_by_kind": {k: v for k, v in self.by_kind.items() if v}}
 
 
+UNTAGGED = "untagged"
 REGISTRY = BlockRegistry()
 
 
@@ -317,8 +339,13 @@ class MappedBlock:
         self.locked = False
         self._u8 = np.frombuffer(mapping, dtype=np.uint8)
         self.address = int(self._u8.ctypes.data)
-        registry.track(mapping, size)
+        self._registry = registry
+        self._kind = registry.track(mapping, size)
         # no reference to ``mapping`` is kept here: the arrays hold it, and it goes with the last one
+
+    def tag(self, kind: str) -> None:
+        """Count this mapping under ``kind`` (the stream it belongs to) in the registry."""
+        self._registry.retag(self._kind, self.nbytes, kind)
 
     def frames(self, count: int, shape: tuple, dtype) -> np.ndarray:
         """A ``(count, *shape)`` C-contiguous array over the start of the block."""
@@ -483,28 +510,32 @@ class MemoryEstimate:
 
     ``recording`` = the reserved blocks (whole blocks, whole pages); ``growth`` = the block
     each store may be preparing when the recording ends; ``cube`` = the cube built after the
-    scan (one published frame per reserved frame); ``raw_stack`` = the stacked spectrogram
-    (``np.stack`` copies every raw frame); ``to_counts`` = the float32 block still held while a
+    scan (one published frame per reserved frame); ``to_counts`` = the float32 block still held while a
     reflectance recording is turned back into counts; ``temporary`` = short-lived arrays.
     ``outstanding`` = frame-storage mappings still held from before (already missing from the
-    free memory, so reported but not added again); ``gpu_pool`` = CuPy's pool (on Jetson it is
+    free memory, so reported but not added again); ``reclaimable`` = the part of them a new scan
+    gets back when the cube preview lets the last scan's frames go (its ``record`` blocks: raw
+    blocks still mapped are held by a viewer or a save); ``gpu_pool`` = CuPy's pool (on Jetson it is
     in the same RAM and already allocated, so likewise only reported).
+
+    The raw spectrogram (Keep Spectrogram) adds nothing beyond its blocks: the scan hands its
+    recorded frames on as a ``FrameSequence`` (viewer, HDF5 save), never a stacked copy.
     """
 
     recording: int
     growth: int
     cube: int
-    raw_stack: int
     to_counts: int
     temporary: int = TEMPORARY_BYTES
     outstanding: int = 0
+    reclaimable: int = 0
     gpu_pool: int = 0
     available: int | None = None
     share: float = MEMORY_SHARE
 
     @property
     def total(self) -> int:
-        return self.recording + self.growth + self.cube + self.raw_stack + self.to_counts + self.temporary
+        return self.recording + self.growth + self.cube + self.to_counts + self.temporary
 
     @property
     def allowed(self) -> int | None:
@@ -513,8 +544,6 @@ class MemoryEstimate:
     def describe(self) -> str:
         parts = [f"recording {_gib(self.recording)}", f"growth {_gib(self.growth)}",
                  f"cube {_gib(self.cube)}"]
-        if self.raw_stack:
-            parts.append(f"raw stack {_gib(self.raw_stack)}")
         if self.to_counts:
             parts.append(f"to-counts {_gib(self.to_counts)}")
         parts.append(f"temporary {_gib(self.temporary)}")
@@ -523,31 +552,45 @@ class MemoryEstimate:
             text += f"; {_gib(self.allowed)} allowed of {_gib(self.available)} free"
         if self.outstanding:
             text += f"; {_gib(self.outstanding)} still held by earlier frames"
+            kept = self.outstanding - self.reclaimable
+            if kept > 0:
+                text += f" ({_gib(kept)} by a Spectrogram Viewer or a save of the last raw spectrogram)"
         if self.gpu_pool:
             text += f"; GPU pool {_gib(self.gpu_pool)}"
         return text
 
 
 def estimate_memory(plan: RecordingPlan, available: int | None = None, outstanding: int | None = None,
-                    gpu_pool: int | None = None, reclaim: bool = False) -> MemoryEstimate:
+                    gpu_pool: int | None = None, reclaim: bool = False,
+                    reclaimable: int | None = None) -> MemoryEstimate:
     """The peak memory of ``plan`` (see :class:`MemoryEstimate`); ``available`` defaults to the
-    free RAM now, ``outstanding`` to :data:`REGISTRY`, ``gpu_pool`` to CuPy's pool.
+    free RAM now, ``outstanding`` and ``reclaimable`` to :data:`REGISTRY` (all mapped blocks,
+    and the ``record`` ones), ``gpu_pool`` to CuPy's pool. ``reclaimable`` defaults to
+    ``outstanding`` when only ``outstanding`` is given.
 
-    ``reclaim``: the outstanding mappings (the previous scan's frames, held by its preview) will
-    be let go before this storage is allocated, so they count as free. The caller lets them go
-    and checks again without it before allocating."""
+    ``reclaim``: the reclaimable mappings (the previous scan's frames, held by its preview) will
+    be let go before this storage is allocated, so they count as free; raw blocks still held by a
+    Spectrogram Viewer or a running save do not. The caller lets the preview's frames go and
+    checks again without it before allocating."""
+    if outstanding is None:
+        snapshot = REGISTRY.snapshot()
+        outstanding = snapshot["mapped_bytes"]
+        if reclaimable is None:
+            reclaimable = snapshot["mapped_by_kind"].get("record", 0)
+    elif reclaimable is None:
+        reclaimable = outstanding
     record_float = np.dtype(plan.record.dtype) == np.float32
     est = MemoryEstimate(
         recording=plan.reserve_bytes,
         growth=plan.block_bytes("record") + plan.block_bytes("raw"),
         cube=plan.reserve_frames * plan.record.frame_bytes,
-        raw_stack=0 if plan.raw is None else plan.reserve_frames * plan.raw.frame_bytes,
         to_counts=plan.block_bytes("record") if record_float else 0,
-        outstanding=REGISTRY.snapshot()["mapped_bytes"] if outstanding is None else int(outstanding),
+        outstanding=int(outstanding),
+        reclaimable=min(int(reclaimable), int(outstanding)),
         gpu_pool=int(memory_guard.gpu_memory().get("pool_total", 0)) if gpu_pool is None else int(gpu_pool),
         available=memory_guard.available_bytes() if available is None else int(available))
     if reclaim and est.available is not None:
-        est.available += est.outstanding
+        est.available += est.reclaimable
     return est
 
 
@@ -560,10 +603,10 @@ def capacity_problem(estimate: MemoryEstimate) -> str | None:
 
 
 def bytes_per_frame(plan: RecordingPlan) -> int:
-    """Memory one more recorded frame adds at the peak (slot + cube + raw slot + raw stack)."""
+    """Memory one more recorded frame adds at the peak (slot + cube + raw slot)."""
     per = plan.record.slot_bytes + plan.record.frame_bytes
     if plan.raw is not None:
-        per += plan.raw.slot_bytes + plan.raw.frame_bytes
+        per += plan.raw.slot_bytes
     return per
 
 
@@ -575,8 +618,7 @@ def _peak_bytes(plan: RecordingPlan, reserve_frames: int, estimate: MemoryEstima
         if layout is None:
             continue
         total += math.ceil(reserve_frames / per_block) * plan.block_bytes(stream)    # whole blocks
-        total += reserve_frames * layout.frame_bytes                                  # cube / raw stack
-    return total
+    return total + reserve_frames * plan.record.frame_bytes                           # the cube
 
 
 def max_seconds(plan: RecordingPlan, estimate: MemoryEstimate) -> float | None:
@@ -606,7 +648,7 @@ def max_seconds(plan: RecordingPlan, estimate: MemoryEstimate) -> float | None:
 
 def with_budget(plan: RecordingPlan, estimate: MemoryEstimate) -> RecordingPlan:
     """``plan`` with the ceiling its blocks may grow to: the share of the allowed memory that the
-    recording itself takes at the peak (the cube and the raw stack grow with it)."""
+    recording itself takes at the peak (the cube grows with it)."""
     allowed = estimate.allowed
     if allowed is None:
         budget = plan.reserve_bytes + 8 * (plan.block_bytes("record") + plan.block_bytes("raw"))
@@ -717,6 +759,9 @@ class FrameStore:
             except (OSError, MemoryError, ValueError) as exc:
                 raise StorageError(f"{self.name}: {_gib(self.block_bytes)} block refused by the "
                                    f"operating system ({exc})") from exc
+            tag = getattr(block, "tag", None)
+            if tag is not None:
+                tag(self.name)                       # "record" / "raw": what a new scan may reclaim
             allocated = time.perf_counter_ns()
             try:
                 block.touch(cancel)

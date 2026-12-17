@@ -217,6 +217,38 @@ def rss_bytes():
     return None
 
 
+def peak_rss_bytes():
+    """The process's peak resident memory so far, in bytes: ``VmHWM`` on Linux (since the last
+    :func:`reset_peak_rss`), the peak working set on Windows (``psutil``, never reset); ``None``
+    when unknown. Catches short peaks that sampling ``rss_bytes`` misses (e.g. inside one call
+    on the GUI thread)."""
+    for line in (_read("/proc/self/status") or "").splitlines() if LINUX else ():
+        if line.startswith("VmHWM:"):
+            fields = line.split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                return int(fields[1]) * 1024
+    try:
+        import psutil
+        info = psutil.Process().memory_info()
+        return int(getattr(info, "peak_wset", 0)) or None
+    except Exception:
+        return None
+
+
+def reset_peak_rss() -> bool:
+    """Start :func:`peak_rss_bytes` again from the current RSS (Linux: ``5`` into
+    ``/proc/self/clear_refs``). False where it cannot be reset (Windows: the peak working set is
+    the process's lifetime peak)."""
+    if not LINUX:
+        return False
+    try:
+        with open("/proc/self/clear_refs", "w") as f:
+            f.write("5")
+        return True
+    except OSError:
+        return False
+
+
 def trim_heap() -> bool:
     """Give the C heap's free memory back to the operating system (glibc ``malloc_trim(0)``).
 

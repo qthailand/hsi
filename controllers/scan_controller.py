@@ -43,6 +43,7 @@ from PyQt5.QtWidgets import QMessageBox
 
 from modules.acquisition import ScanSession, build_raw_metadata
 from modules.acquisition import frame_store, memory_guard
+from modules.acquisition.frame_sequence import FrameSequence
 from modules.acquisition.thread import MemoryPreparation
 from modules.dark import DarkFrameLibrary, select_dark, valid_temperature
 from modules.stage import StageThread
@@ -1840,8 +1841,9 @@ class ScanController:
         Args:
             factors: The factors the recording is multiplied by (float32 frames), or ``None``.
             keep_raw: Keep Spectrogram; ``None`` = the checkbox.
-            reclaim: Count the previous scan's frame blocks still held (by the cube preview) as
-                free: they are let go before the storage is allocated.
+            reclaim: Count the previous scan's record blocks still held (by the cube preview) as
+                free: they are let go before the storage is allocated. Raw blocks still held
+                (a save under way; Start has closed the viewers) stay counted as used.
         """
         layout_of = getattr(self.preview_thread, "recording_layout", None)
         layout = layout_of() if layout_of is not None else None
@@ -1899,6 +1901,8 @@ class ScanController:
         try:
             # first counting the last scan's frames as free: on refusal its preview stays
             plan, problem = self._recording_plan(factors, reclaim=True)
+            if problem and self._offer_cancel_saves(problem):
+                plan, problem = self._recording_plan(factors, reclaim=True)    # the save let its frames go
             if plan is not None and not problem:
                 # the last scan's frames go now, before the new blocks (the viewer keeps its cube)
                 self._show_in_cube_preview([])
@@ -1922,6 +1926,14 @@ class ScanController:
         self.win.set_status(f"Preparing memory for the scan... ({plan.reserve_bytes / 1e9:.1f} GB)")
         prep.start()
         return True
+
+    def _offer_cancel_saves(self, problem: str) -> bool:
+        """The scan does not fit while a save of the last raw spectrogram still holds its blocks
+        (the save goes on with its own reference unless cancelled): let the user choose to
+        cancel it. True when it was cancelled and the scan may be planned again."""
+        offer = getattr(self.win, "offer_cancel_saves", None)        # absent on test windows
+        held = frame_store.REGISTRY.snapshot()["mapped_by_kind"].get("raw", 0)
+        return bool(offer is not None and held > 0 and offer(problem, held))
 
     def _on_memory_progress(self, prep, done, total):
         if prep is self._preparation and total:
@@ -2527,10 +2539,10 @@ class ScanController:
             if the LambdaBinner has not been fitted)
             6. Push saturation overlay and log any saturated frames
 
-        The full-res spectrogram buffer (``_spectrograms``) is intentionally
-        *not* cleared here so that downstream consumers can read it after
-        the cube is ready.  It is cleared at the beginning of the next
-        scan via ``start_scan``.
+        The raw frames kept by Keep Spectrogram go to the scan window as a
+        :class:`FrameSequence` over the recorded frames themselves (no stacked
+        copy); the session lets go of its list. Start lets go of the result
+        (``release_result``) before the next scan is planned.
         """
         if self.state != self.SCANNING:
             return
@@ -2660,9 +2672,11 @@ class ScanController:
                 self.win.set_cube_ready(cube, wavelengths)
 
             if self.session.spectrograms:
-                raw_stack = np.stack(self.session.spectrograms, axis=0)
-                self.session.spectrograms = []  # the stacked copy is the only holder now
-                self.win.set_spectrogram_ready(raw_stack, getattr(self, '_raw_metadata', None))
+                # the recorded frames themselves, not a stacked copy (FrameSequence): the
+                # result, the viewer and a save worker hold them; nothing else does
+                raw_frames = FrameSequence(self.session.spectrograms)
+                self.session.spectrograms = []
+                self.win.set_spectrogram_ready(raw_frames, getattr(self, '_raw_metadata', None))
             # ── saturation report ─────────────────────────────
             self._push_sat_overlay()
             n_sat = sum(1 for s in self.session.sat_per_frame if s.any())

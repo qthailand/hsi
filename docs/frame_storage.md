@@ -51,8 +51,8 @@ It does not by itself remove GIL contention, and frame loss is not its only meas
 ## Capacity (checked before the stage starts)
 
 `need = reserved blocks (whole blocks, whole pages) + one growth block per stream + cube (one
-published frame per reserved frame) + raw stack (np.stack copies every raw frame) + one record
-block while reflectance goes back to counts + 64 MiB temporary`; allowed = 0.8 × `MemAvailable`
+published frame per reserved frame) + one record block while reflectance goes back to counts +
+64 MiB temporary`; the raw spectrogram adds nothing beyond its own blocks (Phase 1.5, below); allowed = 0.8 × `MemAvailable`
 (RAM only, never swap). A reflectance scan that does not fit is recorded in counts; a scan that
 does not fit at all is refused with the longest time that fits. Outstanding mappings and CuPy's
 pool (on Jetson the GPU shares the RAM) are reported; both are already missing from
@@ -82,6 +82,40 @@ Start → plan and capacity check → `MemoryPreparation` thread (status "Prepar
 Start is refused while a scan (or its preparation) runs; failure or refusal returns to PREVIEW
 with the reason. Storage prepared but never armed is closed when the recording is taken.
 
+## Raw spectrogram without a stacked copy (Phase 1.5)
+
+The raw frames kept by Keep Spectrogram are handed on as a `FrameSequence`
+(`modules/acquisition/frame_sequence.py`): a read-only `(frames, spatial, spectral)` sequence over
+the recorded frames themselves (the recorder's copies when dynamic, the slot views of the RAM
+blocks when preallocated). Before, `np.stack` copied them all when the scan ended (about 20 GB for
+60 s at 121.6 Hz with the fxo992, on the GUI thread). Its consumers read one frame at a time: the
+scan window (shape), the Spectrogram Viewer (`seq[i]`) and the HDF5 save (`save_hdf5`, chunks of
+one frame, byte-for-byte the same file). `np.asarray(seq)` raises instead of copying.
+
+Lifetime: the blocks are unlocked when the scan ends (unchanged) and stay mapped while the result,
+an open viewer or a save holds the sequence (deferred close: the mapping goes with its last view).
+Who holds it and who lets go:
+
+| Event | What happens |
+|---|---|
+| Close a viewer | The viewer lets go of its reference. The result (Spectrogram Viewer button) is untouched, so closing a viewer is not a Discard; a save under way goes on. |
+| Discard, Start, F6 | The result is let go and every Spectrogram Viewer open on it is closed. Start asks first (the Save / Discard / Cancel question, or Yes / Cancel when only a viewer is open); F6 does not ask. |
+| Save under way when its viewer is closed or the result discarded | The `HDF5SaveWorker` keeps itself and the frames alive until the save ends; the closed viewer stays (hidden) to report the outcome and goes with it. It is not cancelled. |
+| Start refused for memory while a save holds raw blocks | The scan window asks whether to cancel the save (its partial file is removed) and plans again; without a yes the save goes on and the scan is refused with the reason. |
+| Close the window / application | Every question (unsaved result, saves still running) is asked first; Cancel at any of them changes nothing. Only after the last yes are the saves cancelled and the result discarded. A save that does not stop in 10 s keeps the window open; `HDF5SaveWorker.start` also connects `aboutToQuit` to cancel and wait for any worker still running (a quit cannot be refused, a thread left running aborts the process). |
+
+A save ends exactly once: saved, failed or cancelled (`SpectrogramViewer.save_outcomes`). Cancel
+(dialog, `cancel_save`, or `hdf5_worker.cancel_all` when closing) asks the worker to stop; the
+worker checks before every frame and once more after the file is closed, removes the file and
+reports `cancelled`, so a request is never lost to a race at the end of the save. The viewer waits
+for that report instead of blocking the GUI thread, and a second report for the same save is
+ignored. A save that completes before the request arrives is reported as saved. A save still
+running when the next scan is planned keeps its blocks: the registry counts blocks by stream, and
+`reclaim` counts only the `record` blocks (the cube preview lets them go) as coming back, so raw
+blocks held by a save stay counted as used in both capacity checks.
+
+The binned cube is unchanged (built once, `(slit, scan, wavelength)`, ENVI BIP).
+
 ## Benchmark
 
 `tools/bench_frame_store.py` runs the real recorder both ways (dynamic baseline vs preallocated)
@@ -93,6 +127,6 @@ released after the scan.
 
 ## Out of scope for Phase 1
 
-Multiprocessing, pinned memory, a cube-layout redesign (writing frames straight into the cube or a
-raw stack that is a view of its blocks), GIL tuning, block reuse across scans, a ring buffer for
+Multiprocessing, pinned memory, a cube-layout redesign (writing frames straight into the cube; the
+raw stack is Phase 1.5 above), GIL tuning, block reuse across scans, a ring buffer for
 displayed counts frames.

@@ -731,6 +731,7 @@ class ScanWindow(QWidget):
         self._close_confirmed = False       # confirm_close() already asked for the close under way
         self._cal_win = None  # ★ keep reference
         self._spectro_viewer = None
+        self._viewers: set = set()              # Spectrogram Viewers open on a result, or still saving
 
 
         # ── Spectrogram Viewer button ────────────────────────
@@ -1027,7 +1028,9 @@ class ScanWindow(QWidget):
         """Let go of the last scan's result: its cube (counts and reflectance) and raw spectrogram,
         with the buttons that open them. Start calls it once the result may be discarded
         (:meth:`confirm_discard_result`), so its memory is free before the next scan is planned
-        and recorded; a viewer already opened on it keeps its own reference."""
+        and recorded. Every Spectrogram Viewer open on it closes with it; a save of its raw
+        spectrogram that was not cancelled goes on, holding its own reference until it ends."""
+        self._close_result_viewers()
         self.clear_scan_calibration()
         self._pending_cube = None
         self._pending_wavelengths = None
@@ -1185,19 +1188,44 @@ class ScanWindow(QWidget):
             self._discard_without_asking = False
 
     def confirm_discard_result(self, action: str) -> bool:
-        """Ask before ``action`` drops a never-exported result: Save / Discard / Cancel.
+        """Ask before ``action`` drops the last result: Save / Discard / Cancel for a cube never
+        exported, Yes / Cancel for a Spectrogram Viewer still open on its raw spectrogram.
 
-        Returns True to go on (nothing unsaved, or Discard).  Save opens the cube with its
+        Returns True to go on (nothing unsaved, or Discard / Yes). Save opens the cube with its
         export dialog (``save_result_requested``) and returns False like Cancel: the action
         waits until the user has exported and tries again.  During :meth:`start_scan_discarding`
-        (F6) the answer is Discard without the question.
+        (F6) the answer is Discard without the question.  The caller then lets the result go
+        (:meth:`release_result`), which closes the viewers.
         """
-        if not self.has_unsaved_result():
-            return True
-        if self._discard_without_asking:
-            logger.info("%s: unsaved last scan discarded without asking (F6)", action)
+        verdict = self._ask_discard_result(action, viewers=True)
+        if verdict is None:
+            return False
+        if verdict:
             self._result_at_risk = False
-            return True
+        return True
+
+    def _ask_discard_result(self, action: str, viewers: bool):
+        """The questions of :meth:`confirm_discard_result`, changing nothing: ``None`` = do not
+        go on, ``True`` = go on and discard an unsaved cube, ``False`` = go on, nothing was at risk.
+        ``viewers``: also ask when only a Spectrogram Viewer would be closed."""
+        unsaved = self.has_unsaved_result()
+        if self._discard_without_asking:
+            if unsaved:
+                logger.info("%s: unsaved last scan discarded without asking (F6)", action)
+            return True if unsaved else False
+        open_viewers = [v for v in self._viewers if v.holds_data] if viewers else []
+        closing = "\nThe Spectrogram Viewer open on it closes too." if open_viewers else ""
+        if open_viewers and any(v.saving for v in open_viewers):
+            closing += " Its running save goes on in the background."
+        if not unsaved:
+            if not open_viewers:
+                return False
+            answer = QMessageBox.question(
+                self, "Spectrogram Viewer Open",
+                f"A Spectrogram Viewer is open on the last scan's raw spectrogram.\n{action} closes it."
+                + (" Its running save goes on in the background." if any(v.saving for v in open_viewers) else ""),
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            return False if answer == QMessageBox.Yes else None
         held = self._pending_cube if self._pending_cube is not None else self._pending_calibrated
         shape = "x".join(str(n) for n in held.shape)
         what = (f"cube ({shape}) and its raw spectrogram have" if self._pending_spectrogram is not None
@@ -1208,22 +1236,24 @@ class ScanWindow(QWidget):
         answer = QMessageBox.warning(
             self, "Unsaved Scan",
             f"The last scan's {what} not been saved.\n"
-            f"{action} discards it.\n\n"
+            f"{action} discards it.{closing}\n\n"
             f"Save opens {which}; try again once the export has finished.",
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
         if answer == QMessageBox.Discard:
-            self._result_at_risk = False
             return True
         if answer == QMessageBox.Save:
             self.save_result_requested.emit(calibrated if calibrated is not None else self._pending_cube,
                                             self._pending_wavelengths)
-        return False
+        return None
 
     def confirm_close(self, action: str = "Closing the scan window") -> bool:
         """Ask what happens to the scan data before the window closes; True to close.
 
         A running scan is stopped first (Yes): its frames so far become the cube, which is
-        then covered by :meth:`confirm_discard_result`.  The next ``closeEvent`` does not ask again.
+        then covered by the discard question. Both questions (unsaved result, saves still
+        running) are answered before anything changes: only then are the saves cancelled and
+        the result discarded, so a Cancel at any question costs nothing. A save that does not
+        stop keeps the window (and the application) open. The next ``closeEvent`` does not ask again.
         """
         controller = self.controller
         # After controller.cleanup() the camera is stopped: nothing can be built any more.
@@ -1237,16 +1267,68 @@ class ScanWindow(QWidget):
             if answer != QMessageBox.Yes:
                 return False
             controller.stop_scan_manually()
-        self._close_confirmed = self.confirm_discard_result(action)
-        return self._close_confirmed
+        verdict = self._ask_discard_result(action, viewers=False)
+        if verdict is None:
+            return False
+        if not self._ask_cancel_saves(action):
+            return False
+        # everything is answered: now the changes
+        if not self._cancel_saves():
+            return False
+        if verdict:
+            self._result_at_risk = False
+        self._close_confirmed = True
+        return True
+
+    def _ask_cancel_saves(self, action: str) -> bool:
+        """Ask whether the raw spectrogram saves still running may be cancelled (their partial
+        files are removed); True when none runs or the user agrees. Changes nothing."""
+        from modules.cube_io import hdf5_worker
+        saves = hdf5_worker.running()
+        if not saves:
+            return True
+        answer = QMessageBox.question(
+            self, "Saving Spectrogram",
+            f"{len(saves)} raw spectrogram save{'s are' if len(saves) > 1 else ' is'} still running.\n"
+            f"{action} cancels it and deletes the unfinished file.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        return answer == QMessageBox.Yes
+
+    def _cancel_saves(self) -> bool:
+        """Cancel every running save and wait for them; False (with a message) when one did not
+        stop: the application must not close with a worker running."""
+        from modules.cube_io import hdf5_worker
+        if hdf5_worker.cancel_all():
+            return True
+        logger.warning("A spectrogram save did not stop within 10 s")
+        QMessageBox.warning(
+            self, "Saving Spectrogram",
+            "A raw spectrogram save did not stop within 10 seconds.\n"
+            "Nothing was closed; try again once it has stopped.")
+        return False
+
+    def offer_cancel_saves(self, problem: str, held_bytes: int) -> bool:
+        """A scan was refused for memory while a save of the last raw spectrogram holds
+        ``held_bytes``: ask whether to cancel the save (its partial file is removed). True when
+        no save runs any more, so the scan may be planned again; the save otherwise goes on."""
+        from modules.cube_io import hdf5_worker
+        if not hdf5_worker.running():
+            return False
+        answer = QMessageBox.question(
+            self, "Not Enough Memory",
+            f"{problem}\n\nA raw spectrogram save is still running and holds about "
+            f"{held_bytes / 1e9:.1f} GB. Cancel it (the unfinished file is deleted) and try again?",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        return answer == QMessageBox.Yes and self._cancel_saves()
 
     # ── spectrogram ─────────────────────────────────────────────
 
     def set_spectrogram_ready(self, spectrogram, metadata=None):
         """Called after scan completes with keep_spectrogram=True.
 
-        ``metadata`` (bin, exposure, gain, raw_inverted, m/c, ...) is stored with the data
-        when the spectrogram is saved to HDF5.
+        ``spectrogram`` is ``(frames, spatial, spectral)``: the scan's ``FrameSequence``
+        (its recorded frames, not stacked) or an array. ``metadata`` (bin, exposure, gain,
+        raw_inverted, m/c, ...) is stored with the data when the spectrogram is saved to HDF5.
         """
         self._pending_spectrogram = spectrogram
         self._pending_spectrogram_metadata = metadata
@@ -1261,11 +1343,39 @@ class ScanWindow(QWidget):
         return self._pending_spectrogram
 
     def _on_open_spectrogram(self):
-        if self._pending_spectrogram is None:                  
+        if self._pending_spectrogram is None:
             return
-        self._spectro_viewer = SpectrogramViewer()
-        self._spectro_viewer.load(self._pending_spectrogram, self._pending_spectrogram_metadata)
-        self._spectro_viewer.show()
+        old = self._spectro_viewer
+        if old is not None and not old.saving:
+            old.close()                         # lets go of its data
+        # a viewer that is saving stays open: it shows the save's progress, Cancel and outcome
+        viewer = SpectrogramViewer()
+        viewer.save_ended.connect(self._on_viewer_event)
+        viewer.closed.connect(self._on_viewer_event)
+        self._viewers.add(viewer)               # kept alive until closed and not saving
+        self._spectro_viewer = viewer
+        viewer.load(self._pending_spectrogram, self._pending_spectrogram_metadata)
+        viewer.show()
+
+    def _on_viewer_event(self):
+        """A viewer ended its save or was closed: it may go once it does neither any more."""
+        viewer = self.sender()
+        if viewer in self._viewers and not viewer.saving and not viewer.holds_data:
+            self._viewers.discard(viewer)
+            if viewer is self._spectro_viewer:
+                self._spectro_viewer = None
+
+    def _close_result_viewers(self, note: bool = True):
+        """Close every Spectrogram Viewer: each lets go of the raw spectrogram. A save under way
+        is not cancelled by this: its worker holds its own reference and the viewer stays
+        (hidden) until the save has ended. Closing a viewer alone never discards the result
+        (the Spectrogram Viewer button opens a new one)."""
+        viewers = list(self._viewers)
+        for viewer in viewers:
+            viewer.close()
+        self._spectro_viewer = None
+        if note and any(v.saving for v in viewers):
+            self.set_status("The raw spectrogram save goes on in the background")
 
     # ── calibration ──────────────────────────────────────────────
 
@@ -1918,6 +2028,5 @@ class ScanWindow(QWidget):
         self.cube_preview.cleanup()
         if self._cal_win is not None:
             self._cal_win.close()
-        if self._spectro_viewer is not None:                    
-            self._spectro_viewer.close()
+        self._close_result_viewers(note=False)
         super().closeEvent(event)
