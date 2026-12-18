@@ -9,7 +9,9 @@ before the recording is armed; more blocks are prepared in the background while 
 Layers, kept apart so that a shared-memory backend replaces only what it must:
 
 * **allocation** - :class:`MappedBlock` from :class:`LocalBlockAllocator` (anonymous
-  ``mmap``, page-aligned). A Phase 2 allocator would hand out named POSIX shared memory.
+  ``mmap``, page-aligned), or from :class:`~modules.acquisition.shared_blocks.SharedBlockAllocator`
+  (a named shared-memory segment another process can attach; Windows and Linux, see
+  ``shm_backend``). The block interface is the same; the stores do not know which they have.
 * **ownership** - :data:`REGISTRY` counts every mapping still alive, whether held by a store
   or only by views of its frames, and notes when the last view of a block is gone.
 * **storage** - :class:`FrameStore`: fixed-shape slots in blocks, grown by :class:`Grower`,
@@ -276,42 +278,121 @@ class BlockRegistry:
         self.peak_bytes = 0
         self.released_bytes = 0
         self.by_kind: dict = {}
+        self.attached_bytes = 0            # mappings of another process's blocks (readers)
+        self.attached_blocks = 0
+        self.attached_peak = 0
+        self.remote_bytes = 0              # blocks made here that a reader process still holds
+        self._remote: dict = {}            # name -> entry (see remote_hold)
+        self._remote_by_cell: dict = {}    # id(kind cell) -> entry
+        self._live: set = set()            # id(kind cell) of owner mappings still mapped here
 
-    def track(self, mapping, nbytes: int) -> list:
-        """Count ``mapping`` until it is unmapped; returns its kind cell (for :meth:`retag`)."""
+    def track(self, mapping, nbytes: int, role: str = "owner", on_unmapped=None) -> list:
+        """Count ``mapping`` until it is unmapped; returns its kind cell (for :meth:`retag`).
+
+        A ``role="reader"`` mapping is shared memory some *other* process created and owns: the
+        same physical pages are already in that process's ``mapped_bytes``. It is counted apart
+        (``attached_*``) and never in ``mapped_bytes`` / ``by_kind``, so no budget or leak check
+        counts one block of RAM twice.
+
+        ``on_unmapped()`` is called (from whichever thread drops the last view, outside the lock)
+        once the mapping is really gone: the moment a release handshake may be reported.
+        """
+        if role == "reader":
+            with self._lock:
+                self.attached_bytes += nbytes
+                self.attached_blocks += 1
+                self.attached_peak = max(self.attached_peak, self.attached_bytes)
+            weakref.finalize(mapping, self._detached, nbytes, on_unmapped)
+            return [ATTACHED]
         cell = [UNTAGGED]
+        with self._lock:
+            self._live.add(id(cell))
         with self._lock:
             self.mapped_bytes += nbytes
             self.mapped_blocks += 1
             self.peak_bytes = max(self.peak_bytes, self.mapped_bytes)
             self.by_kind[UNTAGGED] = self.by_kind.get(UNTAGGED, 0) + nbytes
-        weakref.finalize(mapping, self._unmapped, nbytes, cell)
+        weakref.finalize(mapping, self._unmapped, nbytes, cell, on_unmapped)
         return cell
 
     def retag(self, cell: list, nbytes: int, kind: str) -> None:
         """Count a tracked mapping under ``kind`` from now on."""
         with self._lock:
-            if cell[0] == kind:
+            if cell[0] == kind or cell[0] == ATTACHED:
                 return
             self.by_kind[cell[0]] = self.by_kind.get(cell[0], 0) - nbytes
             self.by_kind[kind] = self.by_kind.get(kind, 0) + nbytes
             cell[0] = kind
 
-    def _unmapped(self, nbytes: int, cell: list) -> None:
+    def _unmapped(self, nbytes: int, cell: list, on_unmapped=None) -> None:
         with self._lock:
             self.mapped_bytes -= nbytes
             self.mapped_blocks -= 1
             self.released_bytes += nbytes
             self.by_kind[cell[0]] = self.by_kind.get(cell[0], 0) - nbytes
+            self._live.discard(id(cell))
+            entry = self._remote_by_cell.get(id(cell))
+            if entry is not None:
+                entry["here"] = False         # only the reader process keeps these pages now
+        if on_unmapped is not None:
+            on_unmapped()
+
+    def remote_hold(self, name: str, nbytes: int, cell: list) -> bool:
+        """``name`` (a block made here, ``cell`` = its kind cell) is, or may be, mapped by a reader
+        in another process: its pages stay in RAM until that reader lets go, whatever this process
+        does. Counted once per name (never added to ``mapped_bytes``: the same pages), and
+        remembered with whether this process still maps it (``here``): only then does the block
+        count as reclaimable-by-releasing. Returns False when ``name`` is already held."""
+        with self._lock:
+            if name in self._remote:
+                return False
+            entry = {"name": name, "nbytes": int(nbytes), "cell": cell, "here": id(cell) in self._live}
+            self._remote[name] = entry
+            self._remote_by_cell[id(cell)] = entry
+            self.remote_bytes += int(nbytes)
+            return True
+
+    def remote_free(self, name: str) -> bool:
+        """The last reader process let go of ``name`` (released, or died: the OS unmapped it)."""
+        with self._lock:
+            entry = self._remote.pop(name, None)
+            if entry is None:
+                return False
+            self._remote_by_cell.pop(id(entry["cell"]), None)
+            self.remote_bytes -= entry["nbytes"]
+            return True
+
+    def remote_names(self) -> list:
+        with self._lock:
+            return sorted(self._remote)
+
+    def _detached(self, nbytes: int, on_unmapped=None) -> None:
+        with self._lock:
+            self.attached_bytes -= nbytes
+            self.attached_blocks -= 1
+        if on_unmapped is not None:
+            on_unmapped()
 
     def snapshot(self) -> dict:
         with self._lock:
+            remote_by_kind, remote_mapped = {}, {}
+            for entry in self._remote.values():
+                kind = entry["cell"][0]
+                remote_by_kind[kind] = remote_by_kind.get(kind, 0) + entry["nbytes"]
+                if entry["here"]:
+                    remote_mapped[kind] = remote_mapped.get(kind, 0) + entry["nbytes"]
             return {"mapped_bytes": self.mapped_bytes, "mapped_blocks": self.mapped_blocks,
                     "peak_bytes": self.peak_bytes, "released_bytes": self.released_bytes,
-                    "mapped_by_kind": {k: v for k, v in self.by_kind.items() if v}}
+                    "mapped_by_kind": {k: v for k, v in self.by_kind.items() if v},
+                    "attached_bytes": self.attached_bytes, "attached_blocks": self.attached_blocks,
+                    "attached_peak": self.attached_peak, "remote_held_bytes": self.remote_bytes,
+                    "remote_held_blocks": len(self._remote),
+                    "remote_held_by_kind": remote_by_kind,
+                    "remote_mapped_by_kind": remote_mapped}
 
 
 UNTAGGED = "untagged"
+ATTACHED = "attached"        # kind cell of a mapping another process owns (see BlockRegistry.track)
 REGISTRY = BlockRegistry()
 
 
@@ -320,27 +401,53 @@ REGISTRY = BlockRegistry()
 # ══════════════════════════════════════════════════════════════
 
 class MappedBlock:
-    """One page-aligned anonymous RAM mapping (no file behind it).
+    """One page-aligned RAM mapping: anonymous and process-local, or (``mapping=`` given by
+    :class:`~modules.acquisition.shared_blocks.SharedBlockAllocator`) a shared-memory segment.
+
+    This is the *block interface* the stores use: ``nbytes``, ``handle``, ``role``, ``backing``,
+    ``locked``, ``address``, :meth:`frames`, :meth:`touch`, :meth:`lock`, :meth:`unlock`,
+    :meth:`tag`, :meth:`release`. Three things are kept separate on purpose:
+
+    * *RAM only* is a property of the backing (``backing``): anonymous memory, a pagefile-backed
+      section or a tmpfs object, never a file the application owns.
+    * *Locked* (``locked``, :meth:`lock`) is the swap policy and belongs to the process that owns
+      the block; a ``role="reader"`` mapping is never locked and never touched.
+    * *Role*: ``owner`` created the memory (writes, touches, locks, may unlink); ``reader``
+      attached to another process's block and only reads (its arrays are read-only).
 
     The block's own array and every frame view taken from it keep the mapping alive (numpy
     holds the buffer export); :meth:`release` only drops the block's reference.
     """
 
-    handle = None        # a shared-memory block would carry the name other processes attach by
+    handle = None        # a shared block carries the handle another process attaches by
+    role = "owner"
+    backing = "anonymous"
 
-    def __init__(self, nbytes: int, registry: BlockRegistry = REGISTRY):
-        size = _round_up(max(int(nbytes), 1), PAGE)
-        if sys.platform == "win32":
-            mapping = mmap.mmap(-1, size)              # pagefile-backed section, never a named file
+    def __init__(self, nbytes: int, registry: BlockRegistry = REGISTRY, *, mapping=None,
+                 role: str = "owner", handle=None, backing: str | None = None, on_unmapped=None):
+        if mapping is None:
+            size = _round_up(max(int(nbytes), 1), PAGE)
+            if sys.platform == "win32":
+                mapping = mmap.mmap(-1, size)          # pagefile-backed section, never a named file
+            else:
+                mapping = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                                    prot=mmap.PROT_READ | mmap.PROT_WRITE)
         else:
-            mapping = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-                                prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            size = int(nbytes)
+            if size > len(mapping):
+                raise ValueError(f"block of {size} bytes over a {len(mapping)}-byte mapping")
         self.nbytes = size
         self.locked = False
-        self._u8 = np.frombuffer(mapping, dtype=np.uint8)
+        self.role = role
+        self.handle = handle
+        if backing is not None:
+            self.backing = backing
+        self._u8 = np.frombuffer(mapping, dtype=np.uint8, count=size)
+        if role == "reader":
+            self._u8.flags.writeable = False           # a reader can never change the creator's frames
         self.address = int(self._u8.ctypes.data)
         self._registry = registry
-        self._kind = registry.track(mapping, size)
+        self._kind = registry.track(mapping, size, role, on_unmapped)
         # no reference to ``mapping`` is kept here: the arrays hold it, and it goes with the last one
 
     def tag(self, kind: str) -> None:
@@ -357,12 +464,16 @@ class MappedBlock:
 
     def touch(self, cancel: threading.Event | None = None) -> None:
         """Write one byte per page so every page exists in RAM before it is needed."""
+        if self.role == "reader":
+            raise PermissionError("a reader mapping is never written: touching would zero the creator's frames")
         for start in range(0, self.nbytes, TOUCH_CHUNK):
             if cancel is not None and cancel.is_set():
                 raise PreparationCancelled()
             self._u8[start:start + TOUCH_CHUNK:PAGE] = 0
 
     def lock(self) -> str | None:
+        if self.role == "reader":
+            return "a reader mapping is not locked (the process that created the block owns its residency)"
         reason = locker().lock(self.address, self.nbytes)
         self.locked = reason is None
         return reason
@@ -532,6 +643,7 @@ class MemoryEstimate:
     gpu_pool: int = 0
     available: int | None = None
     share: float = MEMORY_SHARE
+    remote_held: int = 0
 
     @property
     def total(self) -> int:
@@ -555,6 +667,8 @@ class MemoryEstimate:
             kept = self.outstanding - self.reclaimable
             if kept > 0:
                 text += f" ({_gib(kept)} by a Spectrogram Viewer or a save of the last raw spectrogram)"
+        if self.remote_held:
+            text += f"; {_gib(self.remote_held)} still mapped by the reading process"
         if self.gpu_pool:
             text += f"; GPU pool {_gib(self.gpu_pool)}"
         return text
@@ -572,11 +686,16 @@ def estimate_memory(plan: RecordingPlan, available: int | None = None, outstandi
     be let go before this storage is allocated, so they count as free; raw blocks still held by a
     Spectrogram Viewer or a running save do not. The caller lets the preview's frames go and
     checks again without it before allocating."""
+    remote_held = 0
     if outstanding is None:
         snapshot = REGISTRY.snapshot()
         outstanding = snapshot["mapped_bytes"]
+        remote_held = snapshot["remote_held_bytes"]
         if reclaimable is None:
-            reclaimable = snapshot["mapped_by_kind"].get("record", 0)
+            # A block a reader process still maps does not come back when this process lets go of
+            # it: its pages stay in RAM until the reader does (release handshake).
+            reclaimable = max(0, snapshot["mapped_by_kind"].get("record", 0)
+                              - snapshot["remote_mapped_by_kind"].get("record", 0))
     elif reclaimable is None:
         reclaimable = outstanding
     record_float = np.dtype(plan.record.dtype) == np.float32
@@ -588,7 +707,8 @@ def estimate_memory(plan: RecordingPlan, available: int | None = None, outstandi
         outstanding=int(outstanding),
         reclaimable=min(int(reclaimable), int(outstanding)),
         gpu_pool=int(memory_guard.gpu_memory().get("pool_total", 0)) if gpu_pool is None else int(gpu_pool),
-        available=memory_guard.available_bytes() if available is None else int(available))
+        available=memory_guard.available_bytes() if available is None else int(available),
+        remote_held=int(remote_held))
     if reclaim and est.available is not None:
         est.available += est.reclaimable
     return est

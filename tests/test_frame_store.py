@@ -102,6 +102,7 @@ def no_leaks():
 
 # ── allocation and ownership ──────────────────────────────────────────
 
+@pytest.mark.local_allocator
 def test_a_block_is_anonymous_page_aligned_ram():
     block = fs.LocalBlockAllocator().allocate(10_000)
     assert block.nbytes % fs.PAGE == 0 and block.nbytes >= 10_000 and block.address % fs.PAGE == 0

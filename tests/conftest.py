@@ -29,13 +29,44 @@ def _qt_message(mode, context, message):
 def pytest_configure(config):
     """Open the crash log, point faulthandler at it and install the Qt message handler."""
     global _log
+    config.addinivalue_line("markers", "local_allocator: about process-local anonymous blocks "
+                                       "(skipped when HSI_FRAME_ALLOCATOR=shared)")
     _log = open(CRASH_LOG, "w", encoding="utf-8")
     faulthandler.enable(file=_log, all_threads=True)
     qInstallMessageHandler(_qt_message)
 
 
 def pytest_report_header(config):
-    return f"crash log (Qt fatal messages, faulthandler dumps): {CRASH_LOG}"
+    lines = [f"crash log (Qt fatal messages, faulthandler dumps): {CRASH_LOG}"]
+    if os.environ.get("HSI_FRAME_ALLOCATOR"):
+        lines.append(f"frame allocator: {os.environ['HSI_FRAME_ALLOCATOR']} (HSI_FRAME_ALLOCATOR)")
+    return lines
+
+
+@pytest.fixture(autouse=True)
+def frame_allocator_mode(request, monkeypatch):
+    """``HSI_FRAME_ALLOCATOR=shared`` runs the existing frame-storage tests on shared-memory blocks.
+
+    The default allocator of every store is swapped for a :class:`SharedBlockAllocator`, so the
+    recorder, stores, raw spectrogram and controller tests double as the Phase 2A regression
+    (Dynamic and Local Preallocated stay the baseline: the variable unset changes nothing).
+    A test that is about *local* anonymous blocks is marked ``local_allocator`` and skipped.
+    """
+    mode = os.environ.get("HSI_FRAME_ALLOCATOR", "")
+    if mode not in ("shared", "shared:mmap", "shared:shared_memory"):
+        yield
+        return
+    if request.node.get_closest_marker("local_allocator"):
+        pytest.skip("about process-local anonymous blocks")
+    from modules.acquisition import frame_store, shared_blocks
+    backend = mode.partition(":")[2] or None
+
+    def factory(registry=frame_store.REGISTRY):
+        return shared_blocks.SharedBlockAllocator(registry=registry, backend=backend, readers=0)
+
+    monkeypatch.setattr(frame_store, "LocalBlockAllocator", factory)
+    yield
+
 
 
 def pytest_runtest_setup(item):

@@ -139,6 +139,8 @@ def main():
     from modules.compute_runtime import initialize_compute
     initialize_compute()
     _init_pyqtgraph_theme()
+    from modules.acquisition.shm_backend import sweep_at_startup
+    sweep_at_startup()          # shared-memory names a crashed run left in /dev/shm (Linux only)
 
     set_taskbar_identity()
     app = QApplication(sys.argv)
