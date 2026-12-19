@@ -45,6 +45,10 @@ def child_attach_then_die(backend, name, size, ready):
     os._exit(9)                                              # killed while attached, nothing closed
 
 
+def child_exit_now():
+    os._exit(0)
+
+
 def child_create_then_die(backend, out):
     be = sb.create_backend(backend)
     seg = be.create(sb.make_name("fi", 1), SIZE)
@@ -510,12 +514,56 @@ class LinuxOnlyTests(unittest.TestCase):
                 handle.write("/dev/sda1 /dev/shm ext4 rw 0 0\nnone /dev/shm tmpfs rw 0 0\n")
             self.assertIsNone(sb.tmpfs_check("/dev/shm", path))
 
+    @linux_only
+    def test_owner_alive_treats_an_unreaped_child_as_dead(self):
+        """A killed child stays a zombie until its parent joins it: /proc still has its stat, with
+        the start time unchanged. It is dead (its mutex-like locks never come back), not alive."""
+        proc = SPAWN.Process(target=child_exit_now)
+        proc.start()
+        stamp = sb.process_stamp(proc.pid)
+        deadline = time.time() + 30
+        while time.time() < deadline and (sb._proc_stat(proc.pid) or ("?", 0))[0] != "Z":
+            time.sleep(0.05)                                 # never join(), is_alive() or poll(): they reap
+        try:
+            self.assertEqual(sb._proc_stat(proc.pid)[0], "Z", "the child did not become a zombie")
+            self.assertFalse(sb.owner_alive(*stamp), "an unreaped dead child looked alive")
+        finally:
+            proc.join(10)
+        self.assertFalse(sb.owner_alive(*stamp))             # reaped: gone
+
     def test_owner_alive_checks_the_start_time_not_only_the_pid(self):
         pid, start = sb.own_stamp()
         self.assertTrue(sb.owner_alive(pid, start))
         self.assertTrue(sb.owner_alive(pid, 0))                # unknown start: existence only
         self.assertFalse(sb.owner_alive(pid, start + 50_000_000), "a reused pid looked like the creator")
         self.assertFalse(sb.owner_alive(2 ** 22 + 12345, start))
+
+    @unittest.skipUnless(IS_WINDOWS, "the Windows psutil start stamp")
+    def test_a_pid_recycled_within_a_second_is_not_the_creator(self):
+        """The stamp is made from the same psutil value it is compared with: only rounding may differ.
+        A tolerance of seconds would call a recycled pid (created within it) the dead process."""
+        pid, start = sb.own_stamp()
+        self.assertTrue(sb.owner_alive(pid, start + 2))
+        for skew in (50, 600, 1500):
+            self.assertFalse(sb.owner_alive(pid, start + skew), f"a process {skew} ms younger passed for it")
+
+    @unittest.skipUnless(IS_WINDOWS, "os.kill(pid, 0) is no probe on Windows")
+    def test_windows_liveness_without_psutil_sees_a_dead_child(self):
+        proc = SPAWN.Process(target=child_exit_now)
+        proc.start()
+        pid = proc.pid
+        proc.join(30)
+        saved = sys.modules.get("psutil")
+        sys.modules["psutil"] = None                           # import psutil -> ImportError
+        try:
+            self.assertTrue(sb.owner_alive(os.getpid(), 0))
+            self.assertFalse(sb.owner_alive(pid, 0), "a finished child looked alive without psutil")
+            self.assertFalse(sb.owner_alive(4_000_001, 0))
+        finally:
+            if saved is None:
+                sys.modules.pop("psutil", None)
+            else:
+                sys.modules["psutil"] = saved
 
     @linux_only
     def test_the_start_stamp_has_no_wall_clock_term(self):

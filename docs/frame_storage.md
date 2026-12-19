@@ -221,3 +221,76 @@ dicts (<= 4096 bytes; many handles are chunked, no frame data ever travels) over
 * **Sweeper:** `shm_backend.sweep_at_startup()` runs when the GUI starts (`main.py`) and is to run before an
   acquisition process creates its first block (2B). It never raises, does nothing on Windows, and never touches
   the names of a live process (identity = pid + start ticks).
+
+## Journal (Phase 2A.3): publishing a scan to another process
+
+`modules/acquisition/journal.py`. Frames stay in the frame blocks; the **journal** (one more block of the same
+allocator, local or shared) says how many rows exist and carries each frame's metadata. A scan is append-only, so a
+published row never changes and a reader needs only the number of published rows. One journal per recording
+(arming): a new recording makes a new journal (its `generation` is part of every check), nothing is reset in place.
+
+| area | content |
+|---|---|
+| header (64 words) | magic, version, capacity, arena size, writer `(pid, start)`, generation, header check; the **commit record** `(committed, arena_used, seq, state, check)`; `committed_shadow`; heartbeat; lock holder; writer counters (`stalls`, `repairs`) |
+| schema | JSON column names: the block is self-describing (`SCAN_SCHEMA`: camera/host stamps, frame id, op/proc ns, flags, record/raw slot, raw counts) |
+| rows | `int64[capacity, ncols]`: user columns, then `row` (ordinal), `payload_off`, `payload_len`, `payload_crc`, `check` |
+| arena | 8-byte-aligned payload bytes (a compact `SaturationRecord`, say), each with a CRC |
+
+**One frame**: the caller writes the frame into its slot; `stage()` writes the payload, then the row with its
+`check` word **last** (a hash of every column, the row ordinal and the generation: a row of zeros never validates);
+`publish()` takes the **publication lock**, writes the commit record and the shadow copy, stamps the heartbeat, and
+releases the lock. `publish()` returns `False` instead of waiting past `lock_timeout` (50 ms): the rows stay staged
+and the next publication covers them (a stall is logged once per streak, and counted in `stalls`).
+`stage()`/`publish()`/`seal()`/`abort()` are serialised inside the writer; `stage(values, payload)` takes any
+C-contiguous buffer (bytes, bytearray, memoryview, numpy array) and stores its bytes. The writer's books
+(`published`, state) follow the commit record at once, so an exception inside the critical section (a hook, a
+`KeyboardInterrupt`) frees the lock, clears the holder word and leaves the books equal to the header: a later
+`abort()` can never publish an older count. `abort(reason)` writes the reason inside the critical section, with the
+record that aborts.
+
+**Memory ordering (x86 and aarch64).** CPython has no barrier, so none is assumed; the lock is the barrier.
+Release orders everything stored before it (frame, payload, row, record) before the release; acquire orders what is
+loaded after it behind the acquire. A reader therefore reads the commit record *inside* the lock and the rows it
+names afterwards, lock-free. That is correct under TSO (x86, where it would also work without the lock) and under
+the weak aarch64 model, because `sem_wait`/`sem_post` (Linux) and the Windows semaphore carry acquire/release
+semantics by definition. Not observable on a PC: `tools/journal_stress.py` (stress with full verification,
+`litmus`) is the evidence to collect on the Orin.
+
+**Reading.** `JournalReader.poll()` returns a `JournalView` (`committed`, `state`, `writer` = `alive` / `finished` /
+`dead`, `busy`, `recovered`, `abort_reason`); only rows below `committed` can be read (`IndexError` otherwise), each
+verified against its check on `read()`. The reader's mapping is read-only; it never releases the lock and never
+writes. A scan that ended normally stays `finished` even when the lock later gets stuck (a reader killed inside it)
+and the writer process is gone: the writer is only declared dead while the journal is still open.
+
+**Crash consistency and recovery.** A killed process leaves a *prefix of the stores it executed, in program order*,
+so: a row whose check matches is complete; a published row is valid; a commit record torn by the kill fails its
+own check. `recover()` returns the **last known safe commit**: the longest prefix of rows that validate (check,
+ordinal, payload bounds and CRC), bounded by what was published (record, else the shadow copy), plus `tail_rows`
+(complete rows nobody could have seen, adopted only with `adopt_tail=True`), `torn_row`, `died_holding_lock` and
+`corrupt` (a *published* row failed: data damage, or the reader had consumed more than validates). Frame bytes are
+covered by order, not by checksum (a pass over every frame would cost more than the frame).
+
+**A killed lock holder.** `multiprocessing` locks are not robust: a holder killed inside the critical section leaves
+the lock held for good. Nobody waits for it: every acquire has a timeout; "writer dead" is decided from the writer's
+process identity (never from the lock) when the lock is busy or the heartbeat is stale (a hung writer that is alive
+is `busy`, not dead); the dead writer's journal is then read lock-free as above. A reader never releases the lock. The
+writer, told by the owner (`holder_is_dead`) that every reader that could hold it is dead, releases it: a reader's
+critical section only reads. `JournalReader.mark_writer_dead()` is for the owner that learns it by other means
+(pipe closed, `Process.is_alive()`); a zombie (killed, not yet joined) counts as dead (`owner_alive` fix, and a
+Windows start stamp must match to within 5 ms: a pid recycled within a second is not the writer).
+`RecoveryReport.lock_stuck` is set when a reader finds the lock held for good by a dead writer (the holder word alone
+cannot show a kill between clearing it and releasing the lock).
+**Known limit:** repair needs the owner to answer "every reader that could hold the lock is dead". With one reader
+(the GUI) that is exact. With several readers a dead one holding the lock cannot be told apart from a live one, so the
+writer keeps its rows staged (nothing is lost, `stalls` grows, a warning is logged) until the owner can answer; the
+policy for more than one reader belongs to the process-isolation milestone.
+
+**Timeouts.** `PublicationLock.acquire` takes any timeout (`inf`, nan, negative) and waits in slices of at most 10 ms
+against a monotonic deadline: `sem_timedwait` takes an absolute wall-clock time, so one long wait would follow a
+clock step (NTP after boot on a board without an RTC); a step now costs at most one slice.
+
+Tests: `tests/test_journal.py` (format, protocol, every recovery state by writing the block, spawned writer and
+readers with full verification, a kill at each named point of the protocol, kills at random instants, a hung writer,
+a reader killed holding the lock). Numbers: `python tools/journal_stress.py latency --rate 124 --seconds 60`
+(p50/p99/p99.9/max of stage, publish, lock wait and writer-to-reader visibility) and `... stress --count 100000`.
+

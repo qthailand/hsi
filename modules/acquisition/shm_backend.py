@@ -69,6 +69,21 @@ class SharedMemoryUnavailable(OSError):
 #  Process identity and names
 # ══════════════════════════════════════════════════════════════
 
+def _proc_stat(pid: int):
+    """Linux: ``(state, start ticks)`` of ``pid`` from ``/proc/<pid>/stat`` (fields 3 and 22), or ``None``.
+
+    ``state`` is the one-letter scheduler state; ``Z`` is a zombie: the process is dead and only waits
+    for its parent to reap it (a killed child of a parent that has not yet joined it).
+    """
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as handle:
+            data = handle.read().decode("ascii", "replace")
+        fields = data[data.rindex(")") + 2:].split()      # skip "pid (comm) ": comm may hold spaces
+        return fields[0], int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _proc_start_ticks(pid: int):
     """Linux: start time of ``pid`` in clock ticks since boot (``/proc/<pid>/stat`` field 22), or ``None``.
 
@@ -76,12 +91,8 @@ def _proc_start_ticks(pid: int):
     between two processes (an Orin without a battery-backed RTC, NTP after boot) cannot make a live
     creator look dead, or a reused pid look alive.
     """
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as handle:
-            data = handle.read().decode("ascii", "replace")
-        return int(data[data.rindex(")") + 2:].split()[19])      # skip "pid (comm) ": comm may hold spaces
-    except (OSError, ValueError, IndexError):
-        return None
+    stat = _proc_stat(pid)
+    return None if stat is None else stat[1]
 
 
 def process_stamp(pid: int | None = None) -> tuple:
@@ -141,13 +152,43 @@ def _b36(value: int) -> str:
             return out
 
 
+_START_TOLERANCE_MS = 5
+
+
+def _windows_pid_running(pid: int) -> bool:
+    """Existence of a live process on Windows without psutil (``os.kill(pid, 0)`` is no probe there)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5                      # access denied: it exists
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259                                 # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError, ImportError):
+        return True                                                  # cannot tell: never claim a death
+
+
 def owner_alive(pid: int, start) -> bool:
     """Is the process that made a segment still the same live process?
 
     ``start`` is the second element of :func:`process_stamp` (``0`` = unknown: existence only).
     """
-    ticks = _proc_start_ticks(pid)
-    if ticks is not None:                                 # Linux: exact, no clock involved
+    stat = _proc_stat(pid)
+    if stat is not None:                                  # Linux: exact, no clock involved
+        state, ticks = stat
+        if state in ("Z", "X"):
+            return False                                  # a zombie is dead: it only waits to be reaped
         return not start or ticks == start
     if os.path.isdir("/proc") and not IS_WINDOWS:
         return False                                      # no /proc/<pid>: the process is gone
@@ -159,9 +200,13 @@ def owner_alive(pid: int, start) -> bool:
             return False
         if not proc.is_running():
             return False
-        return not start or abs(proc.create_time() * 1000 - start) < 2000
+        # The stamp was made from this very value, so only float rounding may differ: a wide
+        # tolerance would accept a recycled pid created within it of the dead process.
+        return not start or abs(proc.create_time() * 1000 - start) < _START_TOLERANCE_MS
     except ImportError:
         pass
+    if IS_WINDOWS:
+        return _windows_pid_running(pid)
     try:
         os.kill(pid, 0)                  # POSIX without /proc or psutil: existence only
     except ProcessLookupError:

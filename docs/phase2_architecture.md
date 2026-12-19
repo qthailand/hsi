@@ -356,11 +356,11 @@ Q5 ทำ Phase 2 ให้ครบถ้าผ่าน Functional Validation;
 | # | ข้อกำหนด | Milestone | สถานะ |
 |---|---|---|---|
 | 1 | ตรวจ resource tracker (Python 3.10, creator/reader ใช้ tracker ร่วม); ห้ามสมมติว่า unregister ฝั่ง reader ปลอดภัย | 2A.1 | **เสร็จ**: ไม่ปลอดภัย พิสูจน์แล้ว; attach ไม่แตะ tracker (`tests/test_shm_backend.py`) |
-| 2 | Recovery protocol เมื่อ process ถูก kill ขณะถือ publication lock + กู้ last known safe commit | 2A.3 | ออกแบบด้านล่าง; implement พร้อม journal |
+| 2 | Recovery protocol เมื่อ process ถูก kill ขณะถือ publication lock + กู้ last known safe commit | 2A.3 | **เสร็จใน 2A.3**: `recover()` / `JournalReader.poll()`; kill ทุกจุดของ protocol, kill ขณะถือล็อก, reader ตายขณะถือล็อก (ดู "ผล 2A.3") |
 | 3 | Display ring: sync ถูกต้องบน ARM64 และไม่บล็อก acquisition | 2B.2 | ออกแบบด้านล่าง |
 | 4 | Memory budget ไม่ double-count shared physical memory + ตรวจ release handshake | 2A.1 (นับ) / 2A.2 (handshake) | **เสร็จใน 2A.2**: `remote_held_*` ใน registry (ไม่ใส่ใน `mapped_bytes`, ไม่นับเป็น reclaimable ขณะ reader ยังถือ), handshake `blocks`/`attached`/`released`, `reader_lost`; test ด้วย process จริง + fault injection |
 | 5 | แยก RAM-only storage ออกจาก memory lock และ swap policy | 2A.1 | **เสร็จ**: `backing` / `locked` / `swappable` แยกกัน (`SharedBlock.residency()`), reader ไม่ lock/touch |
-| 6 | Fault injection: crash ระหว่าง lock, attach, unlink, release | 2A.1 (attach/unlink/release) / 2A.3 (lock) | attach/unlink/release เสร็จ; "lock" = ถือ publication lock → 2A.3 |
+| 6 | Fault injection: crash ระหว่าง lock, attach, unlink, release | 2A.1 (attach/unlink/release) / 2A.3 (lock) | **เสร็จ**: attach/unlink/release (2A.1); lock (2A.3): ฆ่า writer ที่ทุกจุดของ protocol (11 จุด), ที่เวลาสุ่ม 3 แบบ, writer ค้างในล็อก, reader ตายในล็อก, ไม่มีคำตัดสิน holder |
 | 7 | POA ไม่มี frame id/timestamp: รายงาน frame loss เป็น *not countable* ไม่ใช่ศูนย์ | A/B tool, 2B | บันทึกใน test plan ข้างล่าง |
 | 8 | Chunking สำหรับ IPC payload ที่มี block handle จำนวนมาก | 2A.1 | **เสร็จ**: `chunk_handles` / `HandleAssembler` + test |
 
@@ -376,7 +376,7 @@ Q5 ทำ Phase 2 ให้ครบถ้าผ่าน Functional Validation;
   ใช้ fd หลายร้อยตัวทั้งฝั่ง creator และ reader; `ulimit -n` ปกติ 1024. จัดการด้วย `ensure_descriptors()` (ยกเพดาน soft ไปหา hard,
   ไม่ได้ก็ล้มอย่างสะอาดตอน prepare สำหรับ block ที่วางแผนไว้ หรือที่ block ที่ข้ามเพดานสำหรับ block ที่เพิ่ม/attach กลาง scan) + test. ควรพิจารณา block ที่ใหญ่ขึ้นในโหมด shared (วัดบน Orin).
 - Python บน PC: anaconda base เป็น **3.13.5** ไม่ใช่ 3.10 (ที่ Orin ใช้ 3.10); Python 3.10.11 อยู่ที่ `python3` (Store). ทดสอบทั้งสอง.
-  Linux จริงทดสอบผ่าน WSL (Ubuntu 20.04, Python 3.8, ไม่มี numpy → รันเฉพาะ `test_shm_backend.py`).
+  Linux จริงทดสอบผ่าน WSL (Ubuntu 20.04, Python 3.8; ตอนนี้มี numpy 1.17 + pytest 4.6 แล้ว รัน test ของ Phase 2 ได้ทั้งชุดด้วย `--noconftest` + shim ที่ stub โมดูลภายนอก).
 
 #### ผลรีวิวอิสระของ 2A.1 (3 มุม + ผู้พิสูจน์แย้ง) และการแก้
 
@@ -397,6 +397,52 @@ registry `remote_hold/remote_free`, `estimate_memory` รู้ block ที่ 
 attach ซ้ำชื่อเดิมรายงาน released ทั้งที่ยัง map อยู่ · `reader_lost` ของ id ที่ไม่เคยวางแผนลดจำนวน reader · assembler ค้างหลัง handle เสีย ·
 `flush` ทำชื่อหายเมื่อ transport ล้ม · test ที่พึ่ง `sleep`. ทุกข้อมี test; mutant 17 แบบถูกฆ่าครบ (ข้อ "ack ของ reader ที่ตายแล้วใน allocator" ซ้ำกับ guard ของ OwnerSide จึงไม่มี test แยก).
 ข้อจำกัดที่ยอมรับ: บน Windows `unlink` เป็น no-op จึงทดสอบการ "ปฏิเสธ attach หลัง unlink" ไม่ได้ (Linux เท่านั้น).
+
+#### ผล 2A.3 (journal, recovery, fault injection) และรีวิวอิสระ
+
+ทำแล้ว: `modules/acquisition/journal.py` (ดู `docs/frame_storage.md` "Journal"), `tools/journal_stress.py`, `tests/test_journal.py` (139 test).
+หนึ่ง journal ต่อ scan ใน block เดียว (local หรือ shared) · publish = เขียน frame → payload → แถว (check word **เป็นตัวสุดท้าย**) →
+ล็อก → commit record + shadow + heartbeat → ปล่อยล็อก · reader อ่าน commit record *ในล็อก* แล้วอ่านแถว `< committed` แบบ lock-free ·
+`recover()` ตรวจ prefix ที่ถูกต้องของแถว (check, ordinal, ขอบเขต payload, CRC) อ่านแบบ lock-free ได้โดยไม่ต้องใช้ล็อก.
+
+**ปรับจากแผนเดิม (ไม่เปลี่ยน architecture):** "frame_id ต่อเนื่อง" ใช้ไม่ได้ (frame id ข้ามได้จริงเมื่อกล้องทิ้งเฟรม) จึงใช้ *ลำดับแถว*
+(`row` ordinal) ใน check ของแถวแทน; `min(committed, shadow)` กลายเป็น "ค่าที่อ้างถึง (record ถ้าผ่าน check ไม่งั้น shadow) แล้วตัดด้วย prefix ที่ validate ได้";
+`lock_owner` เป็น holder word ที่ *writer* เขียน (reader เขียน header ไม่ได้ เพราะ mapping เป็น read-only) — reader ที่ตายขณะถือล็อกจึงกู้ผ่านคำตัดสินของ owner (`holder_is_dead`) ไม่ใช่ผ่าน header.
+เจอระหว่างทำ: `owner_alive` มองลูกที่ถูก kill แต่ยังไม่ถูก join (zombie บน Linux) ว่ายังมีชีวิต → แก้ใน `shm_backend` พร้อม test (Linux).
+
+**ผลวัด (Windows 11, 24 CPU; หน่วย µs; `bench` จาก `tools/journal_stress.py`; ทุกรอบ errors = 0, stalls = 0):**
+
+| สถานการณ์ | stage p50 / p99 / p99.9 / max | publish p50 / p99 / p99.9 / max | lock wait max | visibility p50 / p99 / p99.9 / max |
+|---|---|---|---|---|
+| 124 Hz, เฟรม 2 MB, 60 s (7,440 commit), Py 3.13 | 54 / 418 / 666 / 972 | 15 / 84 / 266 / 881 | 111 | 119 / 769 / 1,200 / 1,575 |
+| เหมือนกัน, Py 3.10 | 51 / 368 / 708 / 973 | 15 / 91 / 314 / 1,069 | 317 | 119 / 754 / 1,358 / 1,808 |
+| เหมือนกัน, **Linux x86 (WSL, Py 3.8)** | 71 / 532 / 888 / 1,429 | 31 / 132 / 234 / 390 | 278 | 147 / 948 / 1,573 / 2,235 |
+| ไม่หน่วง 1e5 commit, 1 reader, Py 3.13 | 18 / 49 / 161 / 445 | 7 / 23 / 74 / 816 | 361 | 40 / 136 / 276 / 659 |
+| 1e5 commit, 2 readers, Py 3.10 | 17 / 42 / 130 / 275 | 7 / 32 / 102 / 264 | 220 | 46 / 138 / 272 / 913 |
+| 1e5 commit, batch 8 (12,500 publish), Py 3.10 | 14 / 25 / 65 / 954 | 7 / 25 / 80 / 1,534 | 106 | 105 / 231 / 532 / 2,083 |
+| 1e5 commit verified (ทุกแถว/payload/frame เทียบกับค่าที่ควรเป็น), 2 readers, Py 3.10 | — | 5 / 19 / 73 / 410 | 394 | — |
+
+(visibility = เวลาจาก writer ประทับ `host_ns` ถึง reader เห็นแถว โดย reader ที่หมุนอ่านอย่างเดียว; ค่า p99.9 ต้องมีตัวอย่าง ≥ 1,000 — รอบ 124 Hz มี 7,440, รอบอื่น 1e5.)
+ตารางวัดก่อนแก้จากรีวิว; รอบเร็ว (Py 3.10, 20 s + 20k แถว) *หลังแก้* ได้ค่าระดับเดียวกัน (124 Hz: publish p50 13 / p99 67 / p99.9 241, lock wait max 80, visibility p99.9 561; ไม่หน่วง: publish p99.9 61–70) ยกเว้นรอบ 2 reader ครั้งเดียวที่ visibility p99.9 = 6.1 ms (max 6.8 ms) จาก 20k ตัวอย่าง; รันซ้ำ 5 รอบ × 1e5 commit × 2 reader ไม่เจออีก (p99.9 197–258 µs, max 534–1,872 µs) จึงถือเป็นการแย่ง CPU ครั้งเดียวของเครื่อง ไม่ใช่พฤติกรรมของ protocol — รอบเต็มบน Orin จะยืนยัน.
+Litmus message-passing ใต้ล็อก: 0 violation ทั้ง 3 ระบบ (400k รอบ); แบบไม่ล็อกก็ 0 บน x86 ตามที่คาด (TSO) — **หลักฐานของ aarch64 ต้องมาจาก Orin**.
+
+**ผลรีวิวอิสระ** (3 มุม: memory ordering/crash consistency, API/state machine, ความพอเพียงของ test + mutation 55 แบบ; ผู้พิสูจน์แย้งยืนยัน 23 ข้อ, 1 ข้อพิสูจน์บนเครื่องนี้ไม่ได้ (test ที่ใช้ขอบ 20 ms), ตีตก 0 ข้อ, ไม่มี high):
+ไม่พบข้อบกพร่องในตรรกะ ordering/recovery. พบและแก้แล้วทุกข้อ (มี test ที่ล้มเมื่อย้อนโค้ด):
+exception ใน critical section ทำให้ books ของ writer ตามหลัง header แล้ว `abort()` ทำให้ `committed` ถอยหลัง (reader ได้ `JournalCorrupt`) →
+books ตาม commit record ทันที + แปลง holder/ล็อกใน `finally` ·
+journal ที่ sealed แล้วถูกรายงาน `dead` เมื่อล็อกค้างหลัง writer จบปกติ → จำสถานะ finished ·
+timeout เป็น `inf`/ใหญ่เกินทำให้ `OverflowError`, และ timeout ของล็อกบน Linux เป็นเวลา wall-clock (NTP ขยับนาฬิกาหลัง boot บน Orin ทำให้รอเพี้ยน) → รอเป็น slice ≤ 10 ms กับ deadline แบบ monotonic ·
+payload เป็น numpy array/memoryview ที่ item > 1 byte ล้ม → รับ buffer ใดก็ได้ (เก็บเป็น bytes) ·
+abort reason เขียนแม้ abort ไม่สำเร็จ และไม่มีใครอ่านได้ → เขียนใน critical section และเปิดใน `JournalView`/`RecoveryReport` ·
+`died_holding_lock` ไม่เห็นกรณี kill ระหว่างเคลียร์ holder กับปล่อยล็อก → `RecoveryReport.lock_stuck` จาก reader ·
+`owner_alive` บน Windows ยอม start time ต่างได้ 2 วินาที (pid ที่ถูกใช้ซ้ำภายใน 2 วินาทีดูเหมือน writer เดิม — จำลองซ้ำได้ 5/5) → 5 ms, และไม่มี psutil ใช้ `OpenProcess`/`GetExitCodeProcess` แทน `os.kill(pid, 0)` ที่ไม่ใช่การตรวจบน Windows ·
+ช่องว่างของ test (mutant ที่รอดจากชุดเดิม): ไม่มี test ว่าอ่าน commit record *ก่อน* ปล่อยล็อก (เพิ่ม test ด้วยล็อกสอดแนม), thread test กลืน exception และไม่มี positive control, harness อ่านแต่ละแถวครั้งเดียว (เพิ่ม audit ท้ายรอบ + tamper control สองแบบ), random-kill ผูกกับนาฬิกา (ล้มบนเครื่องเร็วกว่า 1.4 เท่า → ผูกกับจำนวนแถวที่ reader เห็น), ขอบ arena/capacity, readable หลัง writer ตาย, exception ใน critical section, `wait()`, seq ย้อน, arena_used, tolerance ของ recovery scan และ latency (เพิ่ม bound ด้านขนาดและหน่วย).
+Mutant ของการแก้และของ test ใหม่ 23 แบบถูกฆ่าครบ (1 แบบเทียบเท่าโดยตรรกะ จึงตัดโค้ดส่วนเกินทิ้ง; mutant ของ zombie ฆ่าได้เฉพาะบน Linux).
+
+**ข้อจำกัดที่ยอมรับ (บันทึกไว้ ไม่แก้ใน 2A.3):**
+(1) reader มากกว่าหนึ่งตัว: ถ้า reader ตัวหนึ่งตายขณะถือล็อก owner ตอบ `holder_is_dead` ไม่ได้ตราบที่ reader อื่นยังอยู่ → writer เก็บแถวไว้เป็น staged (ไม่เสียข้อมูล, มี warning) จนกว่าจะปล่อยหรือ writer จบ; นโยบายสำหรับหลาย reader ไปตัดสินใน 2B (ตอนนี้ reader คือ GUI ตัวเดียว).
+(2) fault injection ฆ่าได้เฉพาะระหว่างการเขียน *ทั้ง* commit record (เก็บเป็น slice เดียว) — "record ขาดครึ่ง" ทดสอบโดยเขียน block ตรง ๆ ไม่ใช่โดย kill (ต้องแก้ writer ให้เขียนทีละ word ถึงจะทำได้ ซึ่งผิดจากโค้ดจริง).
+(3) ไบต์ของ frame ไม่มี checksum (ครอบคลุมด้วยลำดับ: frame เขียนก่อนแถว); จึงตรวจได้เฉพาะ metadata + payload.
 
 #### ออกแบบเพิ่มตามข้อ 2 และ 3 (implement ใน 2A.3 / 2B.2)
 
@@ -422,13 +468,17 @@ writer เขียน slot ที่ไม่ใช่ "latest" และไม
 
 | มาจาก | สิ่งที่ต้องตรวจบน Orin (aarch64, Python 3.10) | สถานะ |
 |---|---|---|
-| 2A.1 | `python3 -m pytest tests/test_shm_backend.py tests/test_shared_blocks.py` (ชุดเต็ม, ไม่ข้าม linux_only) และ `HSI_FRAME_ALLOCATOR=shared` กับ `test_frame_store/test_raw_frames/test_scan_memory_controller` | ค้าง (ผ่านบน Linux x86 WSL เฉพาะ `test_shm_backend.py`) |
+| 2A.1 | `python3 -m pytest tests/test_shm_backend.py tests/test_shared_blocks.py` (ชุดเต็ม, ไม่ข้าม linux_only) และ `HSI_FRAME_ALLOCATOR=shared` กับ `test_frame_store/test_raw_frames/test_scan_memory_controller` | ค้างบน Orin (ผ่านบน Linux x86 WSL: `test_shm_backend` 51, `test_shared_blocks` 33 รวม linux_only) |
 | 2A.1 | ขนาด `/dev/shm` เทียบขนาด scan จริง, พฤติกรรม ENOSPC, `ulimit -n` จริงของ session ที่รันแอป | ค้าง |
 | 2A.1 | `mlock` ของ block ที่สร้างผ่าน `/dev/shm` (ขีดจำกัด memlock, ผลกับ zram) | ค้าง |
 | 2A.1 | Linux + Python >= 3.13: the `track=False` attach branch (no interpreter available here runs it); Python 3.10 on the Orin: the reader-attach-fails scenario (`ENOMEM`/`EMFILE` must not remove the creator's segment) and `test_shm_backend.py` 6x in a row (a test that recorded unrelated tracker calls was flaky on 3.8) | ค้าง |
-| 2A.2 | `python3 -m pytest tests/test_block_ownership.py` ชุดเต็มบน Linux/Orin (ต้องมี numpy+pytest; WSL ที่นี่ไม่มี pip จึงรันไม่ได้): การปฏิเสธ attach หลัง unlink, reader ถูก `kill` กลางการ attach, sweeper ลบชื่อของ creator ที่ตาย (`linux_only` 6 test) | ค้าง |
+| 2A.2 | `python3 -m pytest tests/test_block_ownership.py` บน Orin: การปฏิเสธ attach หลัง unlink, reader ถูก `kill` กลางการ attach, sweeper ลบชื่อของ creator ที่ตาย (`linux_only` 6 test) | ค้างบน Orin (ผ่านบน Linux x86 WSL: 37 test, ไม่ข้ามเลย) |
 | 2A.2 | จำนวน fd ต่อ reader เมื่อ scan จริงมีหลายร้อย block + `reader_lost` ตอน process ตายจริง (ไม่ใช่ pipe ปิด) | ค้าง |
-| 2A.3 | journal / display ring stress บน aarch64 (memory ordering) | ค้าง (เกณฑ์ปิด 2A) |
+| 2A.3 | **เกณฑ์ปิด 2A**: `python3 tools/journal_stress.py stress --count 100000` (verify ทุกแถว/payload/frame, 2 reader) และ `litmus` บน aarch64 ต้อง 0 error / 0 violation; รันซ้ำหลายรอบและตอน CPU โหลด | ค้าง |
+| 2A.3 | `python3 tools/journal_stress.py latency --rate 124 --seconds 60` บน Orin กับเฟรม fxo992 จริง: รายงาน p50/p99/p99.9/max ของ stage, publish, lock wait, visibility (เทียบกับตารางของ PC ด้านบน) | ค้าง |
+| 2A.3 | `python3 -m pytest tests/test_journal.py` ชุดเต็มบน Orin (kill ทุกจุด, random kill, hung writer, reader ตายในล็อก; รวม zombie `linux_only`) และ `JOURNAL_STRESS_N=100000` | ค้าง (ผ่านบน Linux x86 WSL) |
+| 2A.3 | ผลของ clock step: `date -s` ย้อนหลังระหว่างล็อกค้าง — publish/poll ต้องคืนใน ≤ ~1 slice (10 ms) + timeout, ไม่ใช่ตามขนาด step | ค้าง |
+| 2B.2 | display ring stress บน aarch64 (memory ordering) | ค้าง |
 | 2B | A/B thread vs process ที่ 30/60 s ด้วย fxo992 (line rate, frame-id gap, GUI latency) | ค้าง |
 | 2B | CUDA context สองตัว (GUI + acquisition) RAM/latency | ค้าง |
 
