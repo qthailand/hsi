@@ -41,3 +41,37 @@ def imports(conn, modules) -> None:
 def echo(conn, blob) -> None:
     """Send back what was pickled to this child at spawn (arguments of ``Process`` are pickled)."""
     conn.send({"blob": blob, "type": type(blob).__name__, "heavy": loaded_heavy()})
+
+
+# ── Phase 2B.2: peers that die at the worst moment (tests/test_display_ring.py) ──────────────
+
+def ring_writer_dies_holding_lock(conn, lock, slot_bytes: int = 1 << 16) -> None:
+    """A writer process: makes a ring, publishes 3 frames, then dies *holding the publication lock*.
+
+    Protocol: sends ``{"handle", "epoch"}``; waits for ``"die"``; takes the lock and ends without releasing it.
+    """
+    import numpy as np
+    from modules.acquisition.display_ring import DisplayRingWriter
+    from modules.acquisition.shared_blocks import SharedBlockAllocator
+    allocator = SharedBlockAllocator(session="pw", readers=1)
+    ring = DisplayRingWriter.create(allocator, slot_bytes, lock)
+    for k in range(3):
+        ring.publish(np.full((8, 8), k + 1, np.uint16), 1.0, float(k))
+    conn.send({"handle": ring.handle.encode(), "epoch": ring.epoch})
+    conn.recv()
+    lock.acquire(5.0)
+    os._exit(0)
+
+
+def reader_dies_holding_lock(conn, lock, epoch: int) -> None:
+    """A reader process: makes its state block, then dies *holding the publication lock* (as if killed mid-pin).
+
+    Protocol: sends the state block's handle; waits for ``"die"``; takes the lock and ends without releasing it.
+    """
+    from modules.acquisition.display_ring import create_reader_state
+    from modules.acquisition.shared_blocks import SharedBlockAllocator
+    block = create_reader_state(SharedBlockAllocator(session="pr", readers=0), epoch)
+    conn.send(block.handle.encode())
+    conn.recv()
+    lock.acquire(5.0)
+    os._exit(0)

@@ -8,7 +8,10 @@ pipes (commands out, events in), waits for its ``ready`` handshake, and from the
 * **watches** the child: a closed event pipe, a dead ``Process`` or a heartbeat older than ``heartbeat_timeout`` (3 s)
   declares it dead - :attr:`dead_reason` says why, every pending ``call`` raises :class:`HostDied`, and a child that
   is merely hung is terminated (we started it; it holds the camera);
-* ends it with :meth:`shutdown` (ask, wait, terminate, kill: never a process left behind).
+* ends it with :meth:`shutdown` (ask, wait, terminate, kill: never a process left behind);
+* receives what the engine reports (2B.2): the newest display frame is **pulled** with :meth:`read_display` from the
+  shared ring (the ring is attached when the child announces it, and bound to its generation); small engine events
+  and decoded blobs reach the *sink listeners* as ``(callback name, arguments)``, exactly what a sink would be called with.
 
 The child's BLAS/OpenMP environment comes from :mod:`modules.acquisition.process_env` (not the GUI's cap).
 
@@ -28,9 +31,13 @@ import multiprocessing
 import threading
 import time
 
-from . import ipc
+from . import ipc, sink_codec
+from .blob_pool import BlobError, BlobReceiver
+from .display_ring import DisplayRingReader, GenerationMismatch, RingError, WriterGone, create_reader_state
 from .host import HostSpec, run_host
 from .ipc import Channel, ChannelClosed, Message, ProtocolError
+from .journal import PublicationLock
+from .shared_blocks import BlockHandle, SharedBlockAllocator, attach_block
 from .process_env import acquisition_environment, child_environment
 
 logger = logging.getLogger(__name__)
@@ -46,6 +53,9 @@ class HostDied(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+_SESSIONS = itertools.count(1)                      # unique per supervisor in this process: names never collide
 
 
 class AcquisitionProcess:
@@ -67,6 +77,19 @@ class AcquisitionProcess:
         self._lock = threading.Lock()
         self._shutdown_lock = threading.Lock()      # one shutdown at a time; a second caller waits for it
         self._ids = itertools.count(1)
+        self._display_lock = None                  # the shared publication lock of the display ring (made at launch)
+        self._display = None                       # DisplayRingReader of the attached ring
+        self._display_pending = None               # a reader waiting for the writer's "attached"
+        self._display_guard = threading.Lock()
+        self._reader_allocator = SharedBlockAllocator(session=f"g{next(_SESSIONS):x}", readers=0)
+        self._receiver = BlobReceiver()
+        self._sink_listeners: list = []
+        self.display_notice: dict = {}             # the newest "display_ready" event
+        self.display_notices = 0
+        self.display_epochs: list = []             # every ring generation attached, oldest first
+        self.display_error: str | None = None
+        self.blobs_received = 0
+        self.blobs_failed = 0
         self._pending: dict = {}                    # id -> [Event, reply or None]
         self._ready = threading.Event()
         self._finished = threading.Event()          # the reader has ended
@@ -100,6 +123,11 @@ class AcquisitionProcess:
         """``listener(message)`` for every event (``heartbeat``, ``error``, ``bye``... not replies), on the reader thread."""
         self._listeners.append(listener)
 
+    def add_sink_listener(self, listener) -> None:
+        """``listener(name, args)`` for every forwarded engine callback (``"bin_applied", (2,)``; decoded packets for
+        blobs), on the reader thread. Display frames are not delivered this way: pull them (:meth:`read_display`)."""
+        self._sink_listeners.append(listener)
+
     def launch(self, timeout: float | None = None) -> "AcquisitionProcess":
         """Start the process and wait for its handshake.
 
@@ -109,10 +137,18 @@ class AcquisitionProcess:
         """
         if self.state != "created":
             raise RuntimeError(f"already {self.state}")
+        try:        # a spec that cannot be pickled must fail HERE: a failure inside Process.start() leaves a half-built Popen
+            from multiprocessing.reduction import ForkingPickler          # whose finalizer later closes a handle number
+            ForkingPickler.dumps(self.spec)                               # that may by then belong to someone else
+        except Exception as exc:
+            self.state = "dead"
+            self.dead_reason = f"could not start the process: {type(exc).__name__}: {exc}"
+            raise
         self.state = "starting"
         cmd_recv, cmd_send = self._context.Pipe(duplex=False)
         evt_recv, evt_send = self._context.Pipe(duplex=False)
-        process = self._context.Process(target=run_host, args=(cmd_recv, evt_send, self.spec),
+        self._display_lock = PublicationLock.shared(self._context)
+        process = self._context.Process(target=run_host, args=(cmd_recv, evt_send, self.spec, self._display_lock),
                                         name=self.spec.name, daemon=True)
         overrides = self._environment if self._environment is not None else acquisition_environment()
         try:
@@ -190,6 +226,43 @@ class AcquisitionProcess:
         self.call(ipc.PING, timeout)
         return time.perf_counter() - t0
 
+    def request(self, name: str, *args, wait: bool = False, timeout: float = CALL_TIMEOUT_S):
+        """An engine call from the allow-list (``ipc.REQUESTS``): ``request("request_bin", 2)``.
+
+        Without ``wait`` it is sent and forgotten (a refusal comes back as an ``error`` event); with ``wait`` the reply
+        message is returned.
+        """
+        if wait:
+            return self.call(ipc.REQUEST, timeout, name=name, args=list(args))
+        self.send(ipc.REQUEST, name=name, args=list(args))
+        return None
+
+    def read_display(self) -> "object | None":
+        """The newest display frame published since the last one returned (a :class:`~modules.acquisition.display_ring.RingFrame`
+        with its own copy of the pixels), or ``None``. Call it from ONE thread at a time (the ring has a single reader: two concurrent readers would clear each
+        other's pin); it never waits long (bounded lock waits)."""
+        with self._display_guard:
+            reader = self._display
+        if reader is None:
+            return None
+        try:
+            return reader.read()
+        except GenerationMismatch:
+            with self._display_guard:
+                if self._display is reader:
+                    self._display = None
+            return None
+        except WriterGone as exc:
+            self.display_error = str(exc)
+            return None
+
+    @property
+    def display_counters(self) -> dict:
+        """The reader's counters (reads / torn / stale / lock timeouts) and the attached epoch."""
+        with self._display_guard:
+            reader = self._display
+        return {} if reader is None else {"epoch": reader.epoch, **reader.counters()}
+
     def start_engine(self, timeout: float = 10.0) -> Message:
         """``start``: create the camera and run the engine (the reply says it is going, not that frames flow)."""
         return self.call(ipc.START, timeout)
@@ -239,6 +312,7 @@ class AcquisitionProcess:
         self.exitcode = self._process.exitcode
         self._closing = True
         self._finished.wait(3.0)
+        self._release_display()
         for channel in (self._commands, self._events):
             if channel is not None:
                 channel.close()
@@ -295,18 +369,122 @@ class AcquisitionProcess:
             self.last_heartbeat = dict(message.data)
             self.heartbeats += 1
             self._beat_at = time.perf_counter()
+        elif message.type == ipc.DISPLAY_RING:
+            self._on_display_ring(message.data)
+        elif message.type == ipc.DISPLAY_ATTACHED:
+            self._on_display_attached(message.data)
+        elif message.type == ipc.DISPLAY_READY:
+            self.display_notice = dict(message.data)
+            self.display_notices += 1
+        elif message.type == ipc.BLOB:
+            self._on_blob(message.data.get("blob", {}))
+        elif message.type == ipc.SINK:
+            self._on_sink(message.data)
         for listener in list(self._listeners):
             try:
                 listener(message)
             except Exception:
                 logger.exception("listener failed")
 
+    # ── 2B.2: display ring, blobs, forwarded callbacks (reader thread) ────
+
+    def _on_display_ring(self, data: dict) -> None:
+        """A ring was announced (a new generation): attach it read-only, make our state block, tell the writer."""
+        try:
+            epoch = int(data["epoch"])
+            ring_block = attach_block(BlockHandle.decode(str(data["handle"])))
+        except Exception as exc:                  # the name is gone: a newer ring replaced it before we got here
+            logger.warning("display ring not attachable (%s: %s)", type(exc).__name__, exc)
+            return
+        state_block = None
+        try:
+            state_block = create_reader_state(self._reader_allocator, epoch)
+            reader = DisplayRingReader(ring_block, state_block, self._display_lock, epoch)
+        except Exception as exc:
+            logger.error("display ring unusable: %s", exc)
+            ring_block.release()
+            if state_block is not None:
+                state_block.unlink()
+                state_block.release()
+            return
+        with self._display_guard:
+            stale, self._display_pending = self._display_pending, reader
+        if stale is not None:
+            stale.close()
+        try:
+            self._commands.send(Message(ipc.DISPLAY_ATTACH, {"epoch": epoch, "state": state_block.handle.encode()}))
+        except ChannelClosed:
+            pass
+
+    def _on_display_attached(self, data: dict) -> None:
+        """The writer saw our state block: from now on frames of this generation may be read."""
+        epoch = int(data.get("epoch", 0))
+        with self._display_guard:
+            reader = self._display_pending
+            if reader is None or reader.epoch != epoch:
+                return                            # an answer for a ring that has been replaced since
+            self._display_pending = None
+            old, self._display = self._display, reader
+            self.display_epochs.append(epoch)
+        reader.state_block.unlink()               # the writer holds its mapping: the name can go
+        if old is not None:
+            old.close()
+
+    def _on_blob(self, descriptor: dict) -> None:
+        """Take a blob's payload out of its block (a copy), acknowledge it, hand the packet to the listeners."""
+        name = None
+        try:
+            meta, arrays = self._receiver.take(descriptor)
+            name, args = sink_codec.decode_blob(descriptor["kind"], meta, arrays)
+        except Exception as exc:                  # whatever is wrong with the payload: count it, go on
+            self.blobs_failed += 1
+            logger.error("blob %s unreadable: %s: %s", descriptor.get("kind"), type(exc).__name__, exc)
+            name = None
+        finally:
+            try:                                  # acknowledged either way: the sender must not keep the block
+                self._commands.send(Message(ipc.BLOB_ACK, {"id": int(descriptor.get("id", 0))}))
+            except (ChannelClosed, ProtocolError, TypeError, ValueError):
+                pass
+        if name is not None:
+            self.blobs_received += 1
+            self._notify_sink(name, args)
+
+    def _on_sink(self, data: dict) -> None:
+        name = str(data.get("name"))
+        try:
+            args = sink_codec.decode_sink(name, list(data.get("args", [])))
+        except Exception as exc:
+            logger.error("sink event %s unreadable: %s", name, exc)
+            return
+        self._notify_sink(name, args)
+
+    def _notify_sink(self, name: str, args: tuple) -> None:
+        for listener in list(self._sink_listeners):
+            try:
+                listener(name, args)
+            except Exception:
+                logger.exception("sink listener failed")
+
+    def _release_display(self) -> None:
+        with self._display_guard:
+            readers = [r for r in (self._display, self._display_pending) if r is not None]
+            self._display = self._display_pending = None
+        for reader in readers:
+            reader.state_block.unlink()
+            reader.close()
+        self._reader_allocator.unlink_all()
+
     def _pump(self) -> None:
         try:
             while True:
                 try:
                     if self._events.poll(0.1):
-                        self._dispatch(self._events.recv())
+                        try:
+                            self._dispatch(self._events.recv())
+                        except (ChannelClosed, ProtocolError):
+                            raise
+                        except Exception:        # a handler's bug must not end the thread that also watches the heartbeat
+                            logger.exception("event handler failed")
                 except ChannelClosed:
                     if self._closing:
                         return

@@ -15,7 +15,13 @@ A command pipe that reaches its end (the GUI died or closed it) is treated as ``
 the camera closed and the process exits - an acquisition process never outlives its GUI holding the camera.
 
 Heartbeat ``data``: ``seq``, ``t_ns`` (``perf_counter_ns``), ``state`` (``idle`` / ``running`` / ``stopping`` /
-``failed``), ``frames`` (display frames the engine delivered, <= 30/s), ``uptime_s``.
+``failed``), ``frames`` (display frames the engine delivered, <= 30/s), ``uptime_s``, and the counters of the display
+ring, the blob pool and the outbox.
+
+**Nothing in this process ever waits for the GUI.** Events leave through :class:`~modules.acquisition.outbox.EventOutbox`
+(its own thread, bounded, coalescing), display frames through the shared :mod:`display ring <modules.acquisition.display_ring>`
+(newest wins, the writer drops a frame rather than wait) and large payloads through the :mod:`blob pool
+<modules.acquisition.blob_pool>` (bounded, never blocks): a GUI that stops reading costs acquisition nothing.
 
 Data conventions:
     The camera is built from ``HostSpec.backend``: ``{"kind": "synthetic", "args": {...}}`` (no hardware),
@@ -37,9 +43,16 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import ipc
+import numpy as np
+
+from . import ipc, sink_codec
+from .blob_pool import BlobPoolFull, BlobSender
+from .display_ring import OVERSIZE, PUBLISHED, DisplayRingWriter, GenerationMismatch
 from .engine import AcquisitionEngine, AcquisitionSink
 from .ipc import Channel, ChannelClosed, Message, ProtocolError
+from .journal import PublicationLock
+from .outbox import EventOutbox
+from .shared_blocks import BlockHandle, SharedBlockAllocator, attach_block
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +68,12 @@ class HostSpec:
     heartbeat_interval_s: float = 0.5
     allow_debug: bool = False                   # accept the test-only commands of ipc (debug_hang, debug_exit)
     name: str = "acquisition"
+    display: bool = True                        # publish display frames through the shared ring
+    display_slots: int = 3
+    display_slot_bytes: int = 0                 # 0: sized from the first frame (x1.5), grown (new generation) when needed
+    display_check: bool = True                  # CRC of every display frame (the reader verifies it)
+    blob_max_bytes: int = 256 * 1024 * 1024
+    blob_ttl_s: float = 30.0
 
 
 def build_backend(backend: dict, config=None):
@@ -74,10 +93,8 @@ def build_backend(backend: dict, config=None):
 
 
 class _HostSink(AcquisitionSink):
-    """The engine's sink inside the process: counters, plus failures forwarded to the GUI as ``error`` events.
-
-    Every other callback stays the base class's no-op until the display ring and the events of 2B.2 / 2B.3.
-    """
+    """The engine's sink inside the process (worker thread): display frames into the ring, everything else forwarded
+    to the GUI as ``sink`` events or blobs (:mod:`modules.acquisition.sink_codec`). Never blocks."""
 
     def __init__(self, host: "AcquisitionHost"):
         self._host = host
@@ -85,22 +102,86 @@ class _HostSink(AcquisitionSink):
         self.fps = 0.0
 
     def frame(self, frame, fps, timestamp):
-        """Count the display frame (the frame itself stays in this process)."""
+        """Count the display frame and publish it in the ring (the frame itself stays in this process)."""
         self.frames += 1
         self.fps = float(fps)
+        self._host.publish_display(frame, fps, timestamp)
 
     def error(self, message):
         """Forward an engine failure to the GUI as a fatal ``error`` event."""
         self._host.emit_error("camera", str(message), fatal=True)
 
+    def saturation_ceiling(self, ceiling):
+        """Forward (an array goes through a blob)."""
+        self._host.forward("saturation_ceiling", (ceiling,))
+
+    def correction_status(self, status):
+        """Forward."""
+        self._host.forward("correction_status", (status,))
+
+    def sharpness(self, score):
+        """Forward (only the newest waiting score is kept)."""
+        self._host.forward("sharpness", (score,), key="sharpness")
+
+    def snapshot(self, packet):
+        """Forward through a blob."""
+        self._host.forward("snapshot", (packet,))
+
+    def frame_stages(self, packet):
+        """Forward through a blob."""
+        self._host.forward("frame_stages", (packet,))
+
+    def bin_applied(self, bin_value):
+        """Forward."""
+        self._host.forward("bin_applied", (bin_value,))
+
+    def bin_failed(self, requested, message):
+        """Forward."""
+        self._host.forward("bin_failed", (requested, message))
+
+    def params_applied(self):
+        """Forward."""
+        self._host.forward("params_applied", ())
+
+    def params_failed(self, message):
+        """Forward."""
+        self._host.forward("params_failed", (message,))
+
+    def target_temperature_applied(self, temp_c):
+        """Forward."""
+        self._host.forward("target_temperature_applied", (temp_c,))
+
+    def target_temperature_failed(self, message):
+        """Forward."""
+        self._host.forward("target_temperature_failed", (message,))
+
+    def frame_rate(self, hz):
+        """Forward."""
+        self._host.forward("frame_rate", (hz,))
+
+    def wavelength_range_applied(self, info):
+        """Forward."""
+        self._host.forward("wavelength_range_applied", (info,))
+
+    def wavelength_range_failed(self, requested, message):
+        """Forward."""
+        self._host.forward("wavelength_range_failed", (requested, message))
+
 
 class AcquisitionHost:
     """The command loop. ``serve()`` returns the process exit code."""
 
-    def __init__(self, spec: HostSpec, commands: Channel, events: Channel):
+    def __init__(self, spec: HostSpec, commands: Channel, events: Channel, display_lock: PublicationLock | None = None):
         self.spec = spec
         self.commands = commands
         self.events = events
+        self._display_lock = display_lock if display_lock is not None else PublicationLock()
+        self.outbox = EventOutbox(events, on_failure=self._peer_lost)
+        self._allocator = SharedBlockAllocator(session=f"a{os.getpid()}", readers=1)
+        self._blobs = BlobSender(self._allocator, "gui", max_bytes=spec.blob_max_bytes, ttl_s=spec.blob_ttl_s)
+        self._ring: DisplayRingWriter | None = None
+        self._ring_lock = threading.Lock()
+        self._ring_failures = 0
         self._t0 = time.perf_counter()
         self._seq = 0
         self._engine = None
@@ -113,19 +194,26 @@ class AcquisitionHost:
         self._peer_gone = False
         self._stop_asked = 0.0
 
+    def _peer_lost(self) -> None:
+        self._peer_gone = True                    # (outbox thread) the event pipe broke: the GUI is gone
+
     # ── events ───────────────────────────────────────────────
 
-    def emit(self, event: Message) -> bool:
-        """Send an event; ``False`` when the GUI side is gone (then the engine is stopped and the process ends)."""
-        if self._peer_gone:
-            return False
-        try:
-            self.events.send(event)
-            return True
-        except ChannelClosed:
-            self._peer_gone = True                # nobody to talk to: close the camera, then leave
-            self._begin_shutdown()
-            return False
+    def emit(self, event: Message, key: str | None = None, force: bool = False) -> bool:
+        """Queue an event for the GUI (never blocks; see :class:`~modules.acquisition.outbox.EventOutbox`).
+
+        ``False`` when it was dropped: the GUI side is gone (the loop then stops the engine and ends the process) or
+        the queue is full. ``key`` coalesces: a newer event with the same key replaces one still waiting.
+        """
+        return self.outbox.put(event, key=key, force=force)
+
+    def reply(self, message: Message, ok: bool = True, **data) -> None:
+        """Answer ``message`` (a command that asked: it has an id). A *failed* command nobody waits for (sent without an
+        id) is reported as an ``error`` event instead: a refusal must not vanish."""
+        if message.id is not None:
+            self.emit(ipc.reply(message, ok=ok, **data), force=True)
+        elif not ok:
+            self.emit_error("command", f"{message.type}: {data.get('error', 'failed')}")
 
     def _begin_shutdown(self, message: Message | None = None) -> None:
         """Start the end: ask the engine to stop; the loop leaves once its worker has ended."""
@@ -135,14 +223,83 @@ class AcquisitionHost:
 
     def emit_error(self, kind: str, message: str, fatal: bool = False) -> None:
         """Send an ``error`` event (message cut to 1500 characters)."""
-        self.emit(Message(ipc.ERROR, {"kind": kind, "message": message[:1500], "fatal": bool(fatal)}))
+        self.emit(Message(ipc.ERROR, {"kind": kind, "message": message[:1500], "fatal": bool(fatal)}), force=fatal)
 
     def _heartbeat(self) -> None:
         self._seq += 1
-        self.emit(Message(ipc.HEARTBEAT, {
-            "seq": self._seq, "t_ns": time.perf_counter_ns(), "state": self._state,
-            "frames": self._sink.frames if self._sink is not None else 0,
-            "uptime_s": round(time.perf_counter() - self._t0, 3)}))
+        self._blobs.expire()
+        data = {"seq": self._seq, "t_ns": time.perf_counter_ns(), "state": self._state,
+                "frames": self._sink.frames if self._sink is not None else 0,
+                "uptime_s": round(time.perf_counter() - self._t0, 3),
+                "outbox": self.outbox.counters(), "blobs": self._blobs.counters()}
+        ring = self._ring
+        if ring is not None:
+            data["display"] = ring.counters()
+        self.emit(Message(ipc.HEARTBEAT, data), key="heartbeat")
+
+    # ── display ring, forwarded callbacks (worker thread) ────
+
+    def _new_ring(self, nbytes: int) -> DisplayRingWriter:
+        """A ring for frames of ``nbytes`` (a new generation), announced to the GUI; the old one is let go."""
+        slot_bytes = max(int(self.spec.display_slot_bytes), int(nbytes) * 3 // 2, 1 << 16)
+        ring = DisplayRingWriter.create(self._allocator, slot_bytes, self._display_lock, nslots=self.spec.display_slots,
+                                        check=self.spec.display_check)
+        with self._ring_lock:
+            old, self._ring = self._ring, ring
+        if old is not None:
+            old.close()
+        self.emit(Message(ipc.DISPLAY_RING, {"handle": ring.handle.encode(), "epoch": ring.epoch, "slots": ring.nslots,
+                                             "slot_bytes": ring.slot_bytes}), force=True)
+        return ring
+
+    def publish_display(self, frame, fps: float, timestamp: float) -> None:
+        """Put a display frame in the ring and tell the GUI there is a newer one (worker thread, never waits)."""
+        if not self.spec.display or self._ring_failures > 3:
+            return
+        try:
+            array = frame if isinstance(frame, np.ndarray) else (frame.get() if hasattr(frame, "get") else np.asarray(frame))
+            ring = self._ring
+            if ring is None:
+                ring = self._new_ring(array.nbytes)
+            result = ring.publish(array, fps, timestamp)
+            if result == OVERSIZE:                                   # a bigger frame (bin / range changed): a new generation
+                ring = self._new_ring(array.nbytes)
+                result = ring.publish(array, fps, timestamp)
+            if result == PUBLISHED:
+                self.emit(Message(ipc.DISPLAY_READY, {"epoch": ring.epoch, "seq": ring.seq,
+                                                      "publish_ns": time.perf_counter_ns()}), key="display_ready")
+        except Exception as exc:                                     # the display must never take acquisition down
+            self._ring_failures += 1
+            logger.exception("display ring failed")
+            self.emit_error("display", f"{type(exc).__name__}: {exc}")
+
+    def forward(self, name: str, args: tuple, key: str | None = None) -> None:
+        """Send engine callback ``name(*args)`` to the GUI: a ``sink`` event, or a blob for a large payload."""
+        try:
+            encoded = sink_codec.encode(name, args)
+            if encoded[0] == "sink":
+                self.emit(Message(ipc.SINK, {"name": name, "args": encoded[1]}), key=key)
+                return
+            _, kind, meta, arrays = encoded
+            descriptor = self._blobs.send(kind, meta, arrays)
+        except BlobPoolFull as exc:
+            self.emit_error("blob", f"{name} dropped: {exc}")
+            return
+        except Exception as exc:
+            logger.exception("callback %s could not be forwarded", name)
+            self.emit_error("codec", f"{name}: {type(exc).__name__}: {exc}")
+            return
+        self.emit(Message(ipc.BLOB, {"blob": descriptor}), force=True)
+
+    def _close_resources(self) -> None:
+        """At the end: the ring, the blobs and the names still in the namespace; flush the outbox last."""
+        with self._ring_lock:
+            ring, self._ring = self._ring, None
+        if ring is not None:
+            ring.close()
+        self._blobs.close()
+        self._allocator.unlink_all()
+        self.outbox.close(1.0)
 
     # ── engine ───────────────────────────────────────────────
 
@@ -174,12 +331,12 @@ class AcquisitionHost:
         if self._worker is None or stuck:
             waiters, self._stop_waiters = self._stop_waiters, []
             for message in waiters:
-                self.emit(ipc.reply(message, ok=not stuck, state=self._state, frames=self._frames(),
-                                    **({"error": "the engine did not stop"} if stuck else {})))
+                self.reply(message, ok=not stuck, state=self._state, frames=self._frames(),
+                           **({"error": "the engine did not stop"} if stuck else {}))
         if self._shutdown is not None and (self._worker is None or stuck):
-            if self._shutdown.id is not None:
-                self.emit(ipc.reply(self._shutdown, ok=True, state=self._state))
-            self.emit(Message(ipc.BYE, {"reason": "peer gone" if self._peer_gone else "shutdown", "stuck": bool(stuck)}))
+            self.reply(self._shutdown, state=self._state)
+            self.emit(Message(ipc.BYE, {"reason": "peer gone" if self._peer_gone else "shutdown", "stuck": bool(stuck)}),
+                      force=True)
             self._done = True
 
     def _frames(self) -> int:
@@ -187,25 +344,64 @@ class AcquisitionHost:
 
     # ── commands ─────────────────────────────────────────────
 
+    def _attach_display(self, message: Message) -> None:
+        """The GUI attached ring ``epoch`` and made its state block: honour its pin, drop the name, say so."""
+        epoch = int(message.data.get("epoch", 0))
+        with self._ring_lock:
+            ring = self._ring
+            if ring is None or ring.epoch != epoch or ring.reader_attached:
+                # a newer ring was announced meanwhile (the GUI will answer that one), or a repeat: not an error
+                if message.id is not None:
+                    self.reply(message, ok=False, error="stale generation")
+                return
+            try:
+                state_block = attach_block(BlockHandle.decode(str(message.data["state"])))
+                ring.attach_reader(state_block)
+            except (GenerationMismatch, KeyError, ValueError, OSError) as exc:
+                self.emit_error("display", f"attach refused: {type(exc).__name__}: {exc}"[:300])
+                return
+            try:
+                self._allocator.acknowledge([ring.handle], "gui")             # every planned reader attached: unlink
+            except KeyError:
+                pass
+        self.emit(Message(ipc.DISPLAY_ATTACHED, {"epoch": epoch}), force=True)
+        self.reply(message)
+
+    def _request(self, message: Message) -> None:
+        """An engine call from the allow-list (:data:`ipc.REQUESTS`), arguments converted and checked."""
+        name = message.data.get("name")
+        kinds = ipc.REQUESTS.get(name)
+        args = message.data.get("args", [])
+        if kinds is None or not isinstance(args, (list, tuple)) or len(args) != len(kinds):
+            self.reply(message, ok=False, error=f"refused request {name!r}")
+            return
+        converters = {"int": int, "float": float, "list": lambda v: [str(x) for x in v]}
+        converted = [converters[kind](arg) for kind, arg in zip(kinds, args)]
+        if self._engine is None or not self._worker_alive():
+            self.reply(message, ok=False, error="the engine is not running")
+            return
+        getattr(self._engine, name)(*converted)
+        self.reply(message)
+
     def _handle(self, message: Message) -> None:
         kind = message.type
         if kind == ipc.PING:
-            self.emit(ipc.reply(message, t_ns=time.perf_counter_ns(), state=self._state))
+            self.reply(message, t_ns=time.perf_counter_ns(), state=self._state)
         elif kind == ipc.START:
             if self._worker_alive() or self._shutdown is not None:
-                self.emit(ipc.reply(message, ok=False, error="already running or shutting down", state=self._state))
+                self.reply(message, ok=False, error="already running or shutting down", state=self._state)
                 return
             try:
                 self._start_engine()
             except Exception as exc:                                  # a backend that cannot even be built
                 self._state = "failed"
                 logger.exception("start failed")
-                self.emit(ipc.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500], state=self._state))
+                self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500], state=self._state)
                 return
-            self.emit(ipc.reply(message, state=self._state))
+            self.reply(message, state=self._state)
         elif kind == ipc.STOP:
             if not self._worker_alive():
-                self.emit(ipc.reply(message, state=self._state, frames=self._frames()))
+                self.reply(message, state=self._state, frames=self._frames())
                 return
             self._stop_waiters.append(message)
             self._ask_stop()
@@ -213,14 +409,20 @@ class AcquisitionHost:
             if self._shutdown is None:
                 self._begin_shutdown(message)
             else:
-                self.emit(ipc.reply(message, ok=False, error="already shutting down"))
+                self.reply(message, ok=False, error="already shutting down")
+        elif kind == ipc.DISPLAY_ATTACH:
+            self._attach_display(message)
+        elif kind == ipc.BLOB_ACK:
+            self.reply(message, released=self._blobs.ack(int(message.data.get("id", 0))))
+        elif kind == ipc.REQUEST:
+            self._request(message)
         elif kind == ipc.DEBUG_HANG and self.spec.allow_debug:
             time.sleep(float(message.data.get("seconds", 5.0)))      # blocks the loop: no heartbeat meanwhile
-            self.emit(ipc.reply(message))
+            self.reply(message)
         elif kind == ipc.DEBUG_EXIT and self.spec.allow_debug:
             os._exit(int(message.data.get("code", 7)))
         else:
-            self.emit(ipc.reply(message, ok=False, error=f"unknown command {kind!r}"))
+            self.reply(message, ok=False, error=f"unknown command {kind!r}")
 
     # ── loop ─────────────────────────────────────────────────
 
@@ -228,29 +430,35 @@ class AcquisitionHost:
         """Say ``ready``, then heartbeat and apply commands until shutdown. Returns the exit code."""
         self.emit(Message(ipc.READY, {"pid": os.getpid(), "protocol": ipc.PROTOCOL_VERSION, "name": self.spec.name,
                                       "python": sys.version.split()[0], "t_ns": time.perf_counter_ns(),
-                                      "env": _blas_environment(), "blas_threads": _blas_threads()}))
+                                      "env": _blas_environment(), "blas_threads": _blas_threads()}), force=True)
         next_beat = 0.0
-        while not self._done:
-            now = time.perf_counter()
-            if now >= next_beat:
-                self._heartbeat()
-                next_beat = now + max(0.05, self.spec.heartbeat_interval_s)
-            self._check_worker()
-            if self._done:
-                break
-            try:
-                if self.commands.poll(0.05):
-                    message = self.commands.recv()
-                    try:
-                        self._handle(message)
-                    except Exception as exc:                          # a bad command must not take the host down
-                        logger.exception("command %s failed", message.type)
-                        self.emit(ipc.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500]))
-            except ChannelClosed:                                     # the GUI is gone: stop, close the camera, leave
-                self._begin_shutdown()
-                self.commands = _Closed()
-            except ProtocolError as exc:
-                self.emit_error("protocol", str(exc))
+        try:
+            while not self._done:
+                now = time.perf_counter()
+                if now >= next_beat:
+                    self._heartbeat()
+                    next_beat = now + max(0.05, self.spec.heartbeat_interval_s)
+                if self.outbox.failed:                                    # the event pipe broke: the GUI is gone
+                    self._peer_gone = True
+                    self._begin_shutdown()
+                self._check_worker()
+                if self._done:
+                    break
+                try:
+                    if self.commands.poll(0.05):
+                        message = self.commands.recv()
+                        try:
+                            self._handle(message)
+                        except Exception as exc:                          # a bad command must not take the host down
+                            logger.exception("command %s failed", message.type)
+                            self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
+                except ChannelClosed:                                     # the GUI is gone: stop, close the camera, leave
+                    self._begin_shutdown()
+                    self.commands = _Closed()
+                except ProtocolError as exc:
+                    self.emit_error("protocol", str(exc))
+        finally:
+            self._close_resources()
         return 0
 
 
@@ -278,14 +486,15 @@ class _Closed:
         return False
 
 
-def run_host(commands_connection, events_connection, spec: HostSpec) -> None:
+def run_host(commands_connection, events_connection, spec: HostSpec, display_lock: PublicationLock | None = None) -> None:
     """``multiprocessing`` target: serve until shutdown, then end the process (a stuck worker cannot keep it alive)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)        # Ctrl-C in the GUI's console is the GUI's: we end by pipe EOF
     except (ValueError, OSError):
         pass
-    host = AcquisitionHost(spec, Channel(commands_connection, "commands"), Channel(events_connection, "events"))
+    host = AcquisitionHost(spec, Channel(commands_connection, "commands"), Channel(events_connection, "events"),
+                           display_lock)
     code = 1
     try:
         code = host.serve()

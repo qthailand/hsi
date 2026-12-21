@@ -5,6 +5,9 @@
   :class:`AcquisitionSink`. No Qt; run it on your own thread (``run_until_stopped``).
 * :class:`CameraPreviewThread` - the same engine on a ``QThread`` with Qt signals
   (loaded lazily; needs PyQt5).
+* :class:`AcquisitionProxy` - the same engine in a separate *process* (shared-memory display ring, blobs,
+  control pipes: :mod:`.host`, :mod:`.host_process`, :mod:`.display_ring`, :mod:`.blob_pool`) with the signals
+  of :class:`CameraPreviewThread` (lazy; needs PyQt5).
 * :class:`CorrectionStatusDisplay` - Dark and Smile status cards fed from the engine's
   ``correction_status`` dict (lazy; needs PyQt5).
 * :class:`ScanRecorder` - thread-safe "record every frame" buffers.
@@ -41,7 +44,7 @@ __all__ = [
     "FrameSequence",
     "ProcessingConfig",
     "build_raw_metadata", "camera_bit_info",
-    "AcquisitionEngine", "AcquisitionSink", "CameraPreviewThread", "ScanRecorder",
+    "AcquisitionEngine", "AcquisitionSink", "AcquisitionProxy", "CameraPreviewThread", "ScanRecorder",
     "ScanSession", "ScanOutcome", "StageProfiler", "CorrectionStatusDisplay",
 ]
 __requires__ = ("camera", "dark", "frame_exchange", "preprocessing", "saturation_mask", "saturation_profile", "sharpness", "smile",
@@ -55,6 +58,9 @@ def __getattr__(name):
     if name == "CameraPreviewThread":
         from .thread import CameraPreviewThread
         return CameraPreviewThread
+    if name == "AcquisitionProxy":
+        from .proxy import AcquisitionProxy
+        return AcquisitionProxy
     if name == "CorrectionStatusDisplay":
         from .widget import CorrectionStatusDisplay
         return CorrectionStatusDisplay

@@ -16,11 +16,16 @@ One message::
 * ``id``        set by the sender when it wants an answer; the answer carries it as ``reply_to``
 * ``v``         :data:`PROTOCOL_VERSION`; a different version is refused at the handshake
 
-Commands (GUI -> acquisition): ``ping``, ``start``, ``stop``, ``shutdown`` (2B.1); later milestones add the
-recording, camera and configuration commands of ``docs/phase2_architecture.md`` section 3. Two more exist only
-for tests and only when the host was started with ``allow_debug``: ``debug_hang`` (stop answering for
-``seconds``, so the heartbeat stops) and ``debug_exit`` (die at once with ``code``).
-Events (acquisition -> GUI): ``ready`` (handshake), ``heartbeat``, ``reply``, ``error``, ``bye``.
+Commands (GUI -> acquisition): ``ping``, ``start``, ``stop``, ``shutdown`` (2B.1); ``display_attach``,
+``blob_ack`` and ``request`` (2B.2: attach the display ring, acknowledge a blob, ask the engine for one of
+:data:`REQUESTS`); later milestones add the recording, camera and configuration commands of
+``docs/phase2_architecture.md`` section 3. Two more exist only for tests and only when the host was started
+with ``allow_debug``: ``debug_hang`` (stop answering for ``seconds``, so the heartbeat stops) and
+``debug_exit`` (die at once with ``code``).
+Events (acquisition -> GUI): ``ready`` (handshake), ``heartbeat``, ``reply``, ``error``, ``bye``; 2B.2 adds
+``display_ring`` (a ring to attach), ``display_attached`` (the writer saw the reader), ``display_ready`` (a newer
+frame is in the ring: only a wake-up, the frame is *pulled*), ``blob`` (a large payload to take from a block) and
+``sink`` (every small engine callback: ``bin_applied``, ``params_applied``, ...).
 
 Data conventions:
     Times are ``int`` nanoseconds of ``time.perf_counter_ns()`` (one clock for both processes, see
@@ -47,8 +52,16 @@ DEBUG_HANG, DEBUG_EXIT = "debug_hang", "debug_exit"       # tests only; refused 
 # events (acquisition -> GUI)
 READY, HEARTBEAT, REPLY, ERROR, BYE = "ready", "heartbeat", "reply", "error", "bye"
 
-COMMANDS = (PING, START, STOP, SHUTDOWN)
-EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE)
+# 2B.2
+DISPLAY_ATTACH, BLOB_ACK, REQUEST = "display_attach", "blob_ack", "request"
+DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK = ("display_ring", "display_attached", "display_ready",
+                                                             "blob", "sink")
+#: Engine calls a ``request`` command may make (name -> argument kinds); anything else is refused.
+REQUESTS = {"request_params": ("int", "float"), "request_bin": ("int",), "request_snapshot": ("int",),
+            "request_frame_stages": ("list",)}
+
+COMMANDS = (PING, START, STOP, SHUTDOWN, DISPLAY_ATTACH, BLOB_ACK, REQUEST)
+EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE, DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK)
 
 _SCALARS = (type(None), bool, int, float, str)
 
@@ -184,7 +197,8 @@ def reply(to: Message, ok: bool = True, **data) -> Message:
     return Message(REPLY, {"ok": bool(ok), **data}, reply_to=to.id)
 
 
-__all__ = ["BYE", "COMMANDS", "Channel", "ChannelClosed", "DEBUG_EXIT", "DEBUG_HANG", "ERROR", "EVENTS", "HEARTBEAT",
+__all__ = ["BLOB", "BLOB_ACK", "BYE", "COMMANDS", "DISPLAY_ATTACH", "DISPLAY_ATTACHED", "DISPLAY_READY", "DISPLAY_RING",
+           "REQUEST", "REQUESTS", "SINK", "Channel", "ChannelClosed", "DEBUG_EXIT", "DEBUG_HANG", "ERROR", "EVENTS", "HEARTBEAT",
            "MAX_ITEMS", "MAX_MESSAGE_BYTES", "Message",
            "PING", "PROTOCOL_VERSION", "ProtocolError", "READY", "REPLY", "SHUTDOWN", "START", "STOP", "reply",
            "validate"]
