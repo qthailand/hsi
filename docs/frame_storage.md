@@ -294,3 +294,49 @@ readers with full verification, a kill at each named point of the protocol, kill
 a reader killed holding the lock). Numbers: `python tools/journal_stress.py latency --rate 124 --seconds 60`
 (p50/p99/p99.9/max of stage, publish, lock wait and writer-to-reader visibility) and `... stress --count 100000`.
 
+## Recording on the journal (Phase 2A.4): one process records, another rebuilds it
+
+`modules/acquisition/scan_journal.py`. `prepare_storage(plan, journal=JournalConfig(...))` makes one journal per
+prepared recording (the same allocator as the frames, so a shared recording has a shared journal; the default is
+`frame_store.DEFAULT_JOURNAL`, `None`: no journal, Phase 1 behaviour). `ScanRecorder` keeps its Python lists as the
+source of truth (engine, GUI and every existing caller are unchanged) and **also publishes each committed frame as one
+row**: `commit()` writes the frame into its slot as before, `journal.record()` stages the row and publishes it, then the
+lists are appended. A process that holds none of the lists rebuilds the recording from the journal and the frame blocks.
+
+| column | meaning |
+|---|---|
+| `camera_ns`, `host_ns`, `frame_id`, `op_ns`, `proc_ns` | the lists' values (`NONE` = `None`); `op_ns` is the recorder time *before* the publication (the journal reports its own stage/publish latency) |
+| `flags` | `F_OP_GROWING`, `F_PROC_GROWING`, `F_LATE` (best effort: a heap frame, no slot), `F_SAT_DROPPED` (record not journaled), `F_FRAME_OFF_SLOT` (the frame did not fit its slot) |
+| `rec_slot`, `raw_slot` | global slot index in the record / raw store (block = `slot // frames_per_block`); `NONE` = no slot, raw `-1` = kept but not in a slot |
+| `rc_*` | the basic detection (`RawCount`); `rc_profile` indexes the profile ids, which travel once, in the payload of the row that first uses them (`-1` none, `-2` lost) |
+| payload | the frame's `SaturationRecord` as bytes (`encode_saturation`: every array with dtype and shape; round trip bit for bit) |
+
+**Reader side.** `RecordingReader.from_storage(storage)` (same process) or `RecordingReader.attach(manifest, lock)`
+(another process: the manifest names the journal block and the frame blocks by handle, in order; `storage.manifest()`,
+`update(manifest)` after the grower added blocks). It maps everything read-only. `poll()`, `metas(a, b)`, `frame(i)`,
+`raw_frame(i)`; a frame that is not in a shared slot reads as `None`. `kept_rows(kept, window)` returns the rows
+`take_frames(window)` handed over: the journal holds *all* rows; the owner announces how many the recorder kept
+(`storage_report['journal']['kept']`; a frame committed as the recording was disarmed can leave one row more, which the
+lists dropped) and the same camera-time window is applied by stamp.
+
+**Lifecycle.** Created in `prepare_storage` (touched, best-effort `mlock`); heartbeat at arming; sealed by
+`take_frames` (before the check below); aborted when the storage is closed unsealed (re-arm, cancel, error). A frame
+that arrives after the seal is dropped (`JournalClosed`). A new arming makes a new journal. A killed recorder leaves
+the last safe commit (2A.3): every published row is complete and exact.
+
+**Degradation is explicit, never silent.** Arena full: the frame is journaled *without* its saturation record
+(`F_SAT_DROPPED`, `summary()['sat_dropped']`), so it reads as *not checked*, never as "no saturation". Journal full
+(only a `best_effort` recording can get there: late frames are heap arrays beyond the memory budget): the scan goes on
+exactly as it would without a journal, the journal stops at its last row (`overflow` counts the rest). Strict
+recordings cannot exceed it (rows >= slots). A stalled publication (lock busy past 50 ms) keeps the row staged for the
+next one. Objects the codec has no encoding for (test stand-ins) are journaled as dropped.
+
+**Size.** Rows: 144 bytes; payload arena 1 KiB per frame, 1-256 MiB; e.g. 9.4 MiB for 124 Hz x 60 s, 167 MiB for
+149,000 frames. That is under 1 % of the frames it describes, but it is **not in the memory estimate** (`MemoryEstimate`).
+
+**Test hook.** `HSI_RECORDING_JOURNAL=1` makes every prepared recording of the test suite journaled with
+`JournalConfig(verify=True)`: at `take_frames` the recording rebuilt from the journal must equal the lists
+(`verify_parity`: stamps, ids, saturation, raw counts, times, frames and raw frames, index for index), else the test
+fails. Combined with `HSI_FRAME_ALLOCATOR=shared[:mmap|:shared_memory]` the existing suites double as the 2A.4 regression.
+Tests: `tests/test_scan_journal.py`; a recorder in a spawned process read by this one, with kills:
+`python tools/recording_check.py --frames 3000 --kill-at 800`.

@@ -48,6 +48,8 @@ from time import perf_counter_ns as _clock_ns   # recorder latency (the host sta
 
 import numpy as np
 
+from . import journal as _jn
+
 logger = logging.getLogger(__name__)
 
 #: A gap between two frames longer than this many median frame intervals counts as missing frames.
@@ -139,6 +141,14 @@ def _inside(stamp, window):
     return 0
 
 
+def window_rows(stamps, window) -> list:
+    """Indices of the frames :meth:`ScanRecorder.take_frames` keeps for ``window`` (all of them when any frame
+    has no camera time)."""
+    if any(s is None for s in stamps):
+        return list(range(len(stamps)))
+    return [i for i, s in enumerate(stamps) if _inside(s, window) == 0]
+
+
 class FrameTx:
     """One frame being recorded into preallocated slots (:meth:`ScanRecorder.begin`).
 
@@ -148,9 +158,11 @@ class FrameTx:
             (the slot then takes the product, written by :meth:`ScanRecorder.commit`).
     """
 
-    __slots__ = ('generation', 'record', 'raw', 'keep_raw', 'storage', 'counts', 'late', 'begin_ns', 'growing')
+    __slots__ = ('generation', 'record', 'raw', 'keep_raw', 'storage', 'counts', 'late', 'begin_ns', 'growing',
+                 'rec_slot', 'raw_slot')
 
-    def __init__(self, generation, record, raw, keep_raw, storage, counts, late, begin_ns, growing):
+    def __init__(self, generation, record, raw, keep_raw, storage, counts, late, begin_ns, growing,
+                 rec_slot=None, raw_slot=None):
         self.generation = generation
         self.record = record
         self.raw = raw
@@ -160,6 +172,8 @@ class FrameTx:
         self.late = late
         self.begin_ns = begin_ns
         self.growing = growing
+        self.rec_slot = rec_slot          # the slot's index in its store (None: a late frame, not in a slot)
+        self.raw_slot = raw_slot
 
     @property
     def binned_out(self):
@@ -364,6 +378,7 @@ class ScanRecorder:
             known = [s for s in stamps if s is not None]
             self.last_stamps = (known[0] if known else None, known[-1] if known else None,
                                 len(stamps) - len(known), len(stamps))
+            raw_all = self._raw                 # before any trim (that makes a new list)
             kept = frames
             if window is not None and not any(s is None for s in stamps):
                 keep = [_inside(s, window) for s in stamps]
@@ -378,9 +393,25 @@ class ScanRecorder:
                     self._taken_saturation = [r for r, k in zip(saturation, keep) if k == 0]
                     self._taken_raw_counts = [r for r, k in zip(raw_counts, keep) if k == 0]
                     kept = [f for f, k in zip(frames, keep) if k == 0]
-        report = storage.close() if storage is not None else {}
-        if pending is not None:
-            pending.close()
+        parity_error = None
+        if storage is not None and storage.journal is not None:
+            storage.journal.kept = len(frames)           # rows past this are a frame disarmed in flight: dropped
+            try:
+                storage.seal_journal()
+                if storage.journal.config.verify:        # tests: the journal must rebuild exactly these lists
+                    from .scan_journal import verify_parity
+                    verify_parity(storage, frames=frames, raw=raw_all, stamps=stamps, host_stamps=host,
+                                  frame_ids=ids, saturation=saturation, raw_counts=raw_counts, op_ns=op_ns,
+                                  op_growing=op_growing, proc_ns=proc_ns, proc_growing=proc_growing)
+            except BaseException as exc:                 # the storage is closed whatever happened
+                parity_error = exc
+        try:
+            report = storage.close() if storage is not None else {}
+        finally:
+            if pending is not None:
+                pending.close()
+        if parity_error is not None:
+            raise parity_error
         normal = [ns for ns, g in zip(op_ns, op_growing) if not g]
         growing = [ns for ns, g in zip(op_ns, op_growing) if g]
         self.last_storage_report = {
@@ -514,9 +545,11 @@ class ScanRecorder:
                 self._live_dropped += 1
                 return None
             record = storage.record.take()
-            raw = None
+            rec_slot = None if record is None else storage.record.last_slot
+            raw = raw_slot = None
             if keep_raw:
                 raw = storage.raw.take() if storage.raw is not None else None
+                raw_slot = None if raw is None else storage.raw.last_slot
             late = False
             if record is None or (keep_raw and raw is None):
                 missing = 'record' if record is None else 'raw'
@@ -538,7 +571,7 @@ class ScanRecorder:
                     raw = np.empty(storage.raw.slot_shape, storage.raw.dtype)
                 # no raw store at all: commit copies the raw frame (best effort)
             tx = FrameTx(self._generation, record, raw, bool(keep_raw), storage, self._factors is None, late,
-                         start, storage.growing())
+                         start, storage.growing(), rec_slot, raw_slot)
             if storage.record.free < storage.plan.low_water_frames or (
                     storage.raw is not None and keep_raw and storage.raw.free < storage.plan.low_water_frames):
                 storage.poke()
@@ -576,6 +609,8 @@ class ScanRecorder:
             self.abort(tx)
             return False
         record_store = storage.record
+        record_missing = tx.rec_slot is None    # best effort: no free slot, the frame lives on the heap
+        in_slot = not record_missing            # the published frame is the content of its slot
         if tx.counts:
             view = tx.record[record_store.rows] if record_store.rows is not None else tx.record
             if _backed_by(frame, view):
@@ -585,6 +620,7 @@ class ScanRecorder:
                 published = view
             else:
                 published = frame               # a fresh array or another view: never reused either
+                in_slot = False
                 self._warn_layout(f"frame {frame.shape} does not fit the prepared slot {view.shape}")
         else:
             if factors is not None and frame.shape == factors.shape and frame.shape == tx.record.shape:
@@ -592,18 +628,21 @@ class ScanRecorder:
                 published = tx.record
             else:                               # as a dynamic recording: counts, marked mixed
                 published = frame
+                in_slot = False
                 error = (f"frame {frame.shape} does not fit the factors "
                          f"{None if factors is None else factors.shape}")
                 with self._lock:
                     if self.factor_error is None and self._generation == tx.generation:
                         self.factor_error = error
         raw_view = None
+        raw_in_slot = False
         if tx.keep_raw and tx.raw is None and raw_frame is not None:
             raw_view = raw_frame.copy()         # best effort without a raw store (begin allowed it)
         elif tx.raw is not None:
             if raw_frame is not None and raw_frame.shape == tx.raw.shape:
                 np.copyto(tx.raw, raw_frame, casting='same_kind')
                 raw_view = tx.raw
+                raw_in_slot = tx.raw_slot is not None
             elif storage.plan.slot_policy == 'best_effort' and raw_frame is not None:
                 raw_view = raw_frame.copy()
             else:
@@ -620,6 +659,31 @@ class ScanRecorder:
             raw_view.flags.writeable = False
         host_ns = time.perf_counter_ns()
         growing = tx.growing or storage.growing()      # a block was being added while this frame ran
+        journal = storage.journal
+        op_ns = tx.begin_ns + (_clock_ns() - start)   # with a journal: before its publication (its own latency is the journal's)
+        if journal is not None:
+            # Published before the lists are appended, outside the recorder's lock (a publication may wait
+            # for the journal's lock: the GUI's count() / live_frames() must not wait with it). A frame
+            # published just as the recording is disarmed leaves one row more than the lists: the tail.
+            flags = ((_jn.F_OP_GROWING if tx.growing else 0) | (_jn.F_PROC_GROWING if growing else 0)
+                     | (_jn.F_LATE if tx.late else 0)
+                     | (_jn.F_FRAME_OFF_SLOT if not in_slot and not record_missing else 0))
+            try:
+                journal.record(stamp=stamp, host_ns=host_ns, frame_id=frame_id, op_ns=op_ns,
+                               proc_ns=processing_ns, flags=flags,
+                               rec_slot=tx.rec_slot if in_slot else None,
+                               raw_slot=None if raw_view is None else (tx.raw_slot if raw_in_slot else -1),
+                               saturation=saturation, raw_count=raw_count)
+            except _jn.JournalClosed:
+                with self._lock:
+                    self._aborted += 1
+                return False                    # sealed by take_frames meanwhile: the frame goes
+            except Exception as exc:            # full, or broken: the recording cannot be shared
+                with self._lock:
+                    if self._generation == tx.generation:
+                        self._halt(f"recording journal: {type(exc).__name__}: {exc}")
+                    self._aborted += 1
+                return False
         with self._lock:
             if not self._enabled or self._generation != tx.generation:
                 self._aborted += 1
@@ -632,7 +696,7 @@ class ScanRecorder:
             if raw_view is not None:
                 self._raw.append(raw_view)
                 self._raw_stamps.append(stamp)
-            self._op_ns.append(tx.begin_ns + (_clock_ns() - start))
+            self._op_ns.append(op_ns if journal is not None else tx.begin_ns + (_clock_ns() - start))
             self._op_growing.append(tx.growing)
             if processing_ns is not None:
                 self._proc_ns.append(int(processing_ns))

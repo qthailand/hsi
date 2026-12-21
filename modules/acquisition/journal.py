@@ -96,7 +96,7 @@ ROLE_WRITER = 1                        # in H_HOLDER: ``pid << 8 | role`` of who
 #: the block, so Phase 2A.4 can extend it without touching the layout.
 SCAN_SCHEMA = ("camera_ns", "host_ns", "frame_id", "op_ns", "proc_ns", "flags", "rec_slot", "raw_slot",
                "rc_clipped", "rc_near", "rc_level", "rc_pixels", "rc_profile")
-F_OP_GROWING, F_PROC_GROWING, F_LATE = 1, 2, 4
+F_OP_GROWING, F_PROC_GROWING, F_LATE, F_SAT_DROPPED, F_FRAME_OFF_SLOT = 1, 2, 4, 8, 16
 
 M64 = (1 << 64) - 1
 
@@ -993,7 +993,7 @@ def create_journal(allocator, schema: JournalSchema, capacity: int, arena_bytes:
 
 
 __all__ = [
-    "ArenaFull", "F_LATE", "F_OP_GROWING", "F_PROC_GROWING", "JournalClosed", "JournalCorrupt", "JournalError",
+    "ArenaFull", "F_FRAME_OFF_SLOT", "F_LATE", "F_OP_GROWING", "F_PROC_GROWING", "F_SAT_DROPPED", "JournalClosed", "JournalCorrupt", "JournalError",
     "JournalFull", "JournalReader", "JournalSchema", "JournalView", "JournalWriter", "Layout", "NONE",
     "PublicationLock", "RecoveryReport", "SCAN_SCHEMA", "commit_check", "create_journal", "journal_nbytes",
     "recover", "row_checks",

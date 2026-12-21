@@ -37,6 +37,7 @@ Threading:
 from __future__ import annotations
 
 import ctypes
+import itertools
 import logging
 import math
 import mmap
@@ -829,6 +830,7 @@ class FrameStore:
         self._blocks: list[MappedBlock] = []
         self._arrays: list[np.ndarray] = []
         self._next = 0
+        self.last_slot = None
         self._publish_lock = threading.Lock()   # a block is published or the store closed, not both
         self.closed = False
         self.exhausted = False             # the budget refused a block
@@ -927,6 +929,7 @@ class FrameStore:
         if block >= len(arrays):
             return None
         self._next = index + 1
+        self.last_slot = index                 # the global index of the slot just handed out (the journal names it)
         return arrays[block][slot]
 
     def published(self, slot: np.ndarray) -> np.ndarray:
@@ -1024,10 +1027,25 @@ class PreparedStorage:
         self._grower: Grower | None = None
         self._closed = False
         self._report: dict | None = None
+        self.journal = None            # a scan_journal.RecordingJournal when the recording publishes itself
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def attach_journal(self, journal) -> None:
+        """The journal this recording publishes into (:func:`prepare_storage` makes it)."""
+        self.journal = journal
+
+    def manifest(self) -> dict:
+        """Which journal and blocks another process rebuilds this recording from
+        (:func:`modules.acquisition.scan_journal.manifest_of`; call again after the grower added blocks)."""
+        from .scan_journal import manifest_of
+        return manifest_of(self)
+
+    def seal_journal(self) -> bool:
+        """The recording ended normally: publish what is staged and finish the journal."""
+        return True if self.journal is None else self.journal.seal()
 
     def fits(self, factors) -> str | None:
         """Why a recording armed with ``factors`` cannot use this storage (``None`` = it can)."""
@@ -1048,6 +1066,8 @@ class PreparedStorage:
             self._grower = Grower([self.record, self.raw], self.plan.low_water_frames)
             self._grower.start()
             self._grower.poke()
+            if self.journal is not None:
+                self.journal.arm()
 
     def poke(self) -> None:
         if self._grower is not None:
@@ -1070,6 +1090,10 @@ class PreparedStorage:
             streams = [store.summary() for store in stores]
             reserved = sum(s["reserved_bytes"] for s in streams)
             lock_status = self.locks.status(reserved)          # before the blocks are unlocked
+            journal = None
+            if self.journal is not None:
+                self.journal.close()                           # aborts it when nobody sealed it
+                journal = self.journal.summary()
             for store in stores:
                 store.close()                                  # always: unlock and let go
         if not grower_ended:
@@ -1080,7 +1104,7 @@ class PreparedStorage:
             "locked_bytes": sum(s["locked_blocks"] * s["block_bytes"] for s in streams),
             "lock_failures": list(self.locks.failures), "slot_policy": self.plan.slot_policy,
             "grow_error": None if self._grower is None else self._grower.error,
-            "budget_bytes": self.budget.limit}
+            "budget_bytes": self.budget.limit, "journal": journal}
         return self._report
 
     def describe(self) -> str:
@@ -1100,8 +1124,16 @@ class PreparedStorage:
                 + (f": {'; '.join(self.locks.failures)}" if self.locks.failures else "") + ")")
 
 
+#: The :class:`~modules.acquisition.scan_journal.JournalConfig` every prepared recording gets unless
+#: ``prepare_storage`` is told otherwise (``None`` = no journal, the Phase 1 behaviour). The tests set it
+#: from ``HSI_RECORDING_JOURNAL`` so that the whole suite runs on the journal path too.
+DEFAULT_JOURNAL = None
+_UNSET = object()
+_JOURNAL_GENERATIONS = itertools.count(1)
+
+
 def prepare_storage(plan: RecordingPlan, *, cancel: threading.Event | None = None, progress=None,
-                    allocator: LocalBlockAllocator | None = None) -> PreparedStorage:
+                    allocator: LocalBlockAllocator | None = None, journal=_UNSET) -> PreparedStorage:
     """Reserve, touch and lock the blocks of ``plan`` (run it off the GUI thread).
 
     Args:
@@ -1110,6 +1142,9 @@ def prepare_storage(plan: RecordingPlan, *, cancel: threading.Event | None = Non
             :class:`PreparationCancelled` is raised.
         progress: ``progress(done_bytes, total_bytes)`` after each block (any thread).
         allocator: The allocation layer (tests pass a slow or failing one).
+        journal: A ``scan_journal.JournalConfig``: the recording also publishes each frame it commits as one
+            journal row (``storage.journal``, ``storage.manifest()``); ``None`` = no journal; the default is
+            :data:`DEFAULT_JOURNAL`. The journal block comes from the same kind of allocator as the frames.
 
     Raises:
         PreparationCancelled, StorageError.
@@ -1137,7 +1172,19 @@ def prepare_storage(plan: RecordingPlan, *, cancel: threading.Event | None = Non
         if raw is not None:
             raw.close()
         raise
-    return PreparedStorage(plan, record, raw, locks, budget, (time.perf_counter_ns() - start) / 1e6)
+    storage = PreparedStorage(plan, record, raw, locks, budget, (time.perf_counter_ns() - start) / 1e6)
+    config = DEFAULT_JOURNAL if journal is _UNSET else journal
+    if config is not None:
+        from .scan_journal import RecordingJournal
+        try:
+            storage.attach_journal(RecordingJournal.create(allocator or LocalBlockAllocator(), plan, config,
+                                                           next(_JOURNAL_GENERATIONS)))
+            if plan.lock_policy != LOCK_OFF:
+                storage.journal.block.lock()                   # best effort: a swapped-out row would stall a commit
+        except BaseException:
+            storage.close()
+            raise
+    return storage
 
 
 # ══════════════════════════════════════════════════════════════

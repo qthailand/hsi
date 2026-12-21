@@ -40,6 +40,8 @@ def pytest_report_header(config):
     lines = [f"crash log (Qt fatal messages, faulthandler dumps): {CRASH_LOG}"]
     if os.environ.get("HSI_FRAME_ALLOCATOR"):
         lines.append(f"frame allocator: {os.environ['HSI_FRAME_ALLOCATOR']} (HSI_FRAME_ALLOCATOR)")
+    if os.environ.get("HSI_RECORDING_JOURNAL"):
+        lines.append("recording journal: on, parity checked at every take_frames (HSI_RECORDING_JOURNAL)")
     return lines
 
 
@@ -53,6 +55,12 @@ def frame_allocator_mode(request, monkeypatch):
     A test that is about *local* anonymous blocks is marked ``local_allocator`` and skipped.
     """
     mode = os.environ.get("HSI_FRAME_ALLOCATOR", "")
+    journal = os.environ.get("HSI_RECORDING_JOURNAL", "")
+    if journal:
+        # Phase 2A.4: every prepared recording also publishes a journal, and at take_frames the recording
+        # rebuilt from it must equal the recorder's lists (scan_journal.verify_parity raises otherwise).
+        from modules.acquisition import frame_store, scan_journal
+        monkeypatch.setattr(frame_store, "DEFAULT_JOURNAL", scan_journal.JournalConfig(verify=True))
     if mode not in ("shared", "shared:mmap", "shared:shared_memory"):
         yield
         return

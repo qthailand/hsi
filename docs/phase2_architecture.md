@@ -444,6 +444,36 @@ Mutant ของการแก้และของ test ใหม่ 23 แบ
 (2) fault injection ฆ่าได้เฉพาะระหว่างการเขียน *ทั้ง* commit record (เก็บเป็น slice เดียว) — "record ขาดครึ่ง" ทดสอบโดยเขียน block ตรง ๆ ไม่ใช่โดย kill (ต้องแก้ writer ให้เขียนทีละ word ถึงจะทำได้ ซึ่งผิดจากโค้ดจริง).
 (3) ไบต์ของ frame ไม่มี checksum (ครอบคลุมด้วยลำดับ: frame เขียนก่อนแถว); จึงตรวจได้เฉพาะ metadata + payload.
 
+#### ผล 2A.4 (ScanRecorder บน journal) และรีวิวอิสระ
+
+**สิ่งที่ทำ.** `modules/acquisition/scan_journal.py` (ใหม่) + hook ใน `recorder.py` / `frame_store.py`. `prepare_storage(plan, journal=JournalConfig(...))` สร้าง journal 1 ก้อนต่อ 1 การบันทึก (allocator เดียวกับ frame: shared → journal เป็น shared ด้วย). **Recorder ยังถือ list เดิมเป็นแหล่งความจริง (dual write)** engine/GUI/test เดิมจึงไม่ต้องแก้: `commit()` เขียน frame ลง slot → `journal.record()` (stage + publish 1 แถว) → append list. process ที่ไม่มี list สร้างการบันทึกกลับจาก journal + frame block ได้ (`RecordingReader.attach(manifest, lock)`; `storage.manifest()` บอก handle ของ journal และ block ตามลำดับ, `update()` หลัง Grower เพิ่ม block). payload ของแถว = `SaturationRecord` แบบ bytes ที่ round-trip ตรงทุกบิต (ทุก dtype / array ที่เป็น None ได้) และ `profile_id` ส่งครั้งเดียวที่แถวแรกที่ใช้. `HSI_RECORDING_JOURNAL=1` ทำให้ *ทุก* recording ในชุดเทสต์เป็น journaled และเทียบ "สร้างจาก journal" กับ list ทุกช่อง ทุก index ตอน `take_frames` (`verify_parity`) — suite เดิมจึงเป็น regression ของ 2A.4 ไปในตัว.
+
+**ผลตรวจ (หลังแก้ตามรีวิวแล้ว ทุกชุดรันทีละไฟล์).**
+
+| ชุด | Windows Py 3.10 | Windows Py 3.13 |
+|---|---|---|
+| `test_scan_journal` (ใหม่: codec, 3 โหมด, trim, strict/best-effort/late, off-slot, arena เต็ม, journal เต็ม, attach จาก manifest + Grower, thread อ่านขนาน, ฆ่า recorder process) | 45 ผ่าน | 45 ผ่าน |
+| `test_frame_store` / `test_raw_frames` / `test_scan_memory_controller` × {local, shared:shared_memory, shared:mmap} × {journal ปิด, เปิด+parity} | 36/63/17 (local); 35+1 skip/63/17 (shared) ทั้ง 12 ชุดผ่าน | เหมือนกัน |
+| `test_shm_backend` / `test_shared_blocks` / `test_block_ownership` / `test_journal` | 39+14s / 31+2s / 31+6s / 139 | เหมือนกัน |
+
+ข้าม (skip) = test เฉพาะ Linux หรือเฉพาะ local-allocator เหมือนเดิม. ข้าม process: `python tools/recording_check.py` — recorder จริงใน process ลูก (spawn), parent map block แบบ read-only แล้วเทียบ *ทุกแถว* (stamp, id, RawCount + profile, SaturationRecord ทุกรูปแบบ, frame binned ที่ crop keystone, raw) กับ source ที่คำนวณซ้ำได้: 300 เฟรม @300 Hz และ 3000 เฟรมเต็มสปีดไม่มี error; ฆ่า recorder กลางทาง 3 seed (kill jitter) — ได้ safe commit ครบ ทุกแถวที่ publish อ่านกลับตรง, writer ถูกตัดสินว่า dead.
+Mutant 14 แบบ (slot เลื่อน, codec ผิดความกว้าง, profile index, คอลัมน์ผิด, flag หาย, op_ns เพี้ยน, parity ข้ามการเทียบ frame, ไม่ seal, ไม่ปล่อย mapping, `kept` ถูกเมิน ฯลฯ) ถูกฆ่าครบ — 2 แบบแรกรอด (parity เทียบ frame กับ view ของ slot เดียวกัน = ซ้ำซ้อน; `kept` ไม่มี test) จึงเพิ่ม test ที่แก้ copy / สลับ index / ตรวจ kept_rows.
+
+**รีวิวอิสระ (3 มุม: writer / reader+codec+manifest / compat+resource, พร้อมผู้พิสูจน์แย้ง): 17 finding, ยืนยัน 16, ปัดตก 1 (ขนาด arena — อ่านค่าคงที่ผิด). แก้ครบ:**
+- (medium) `best_effort` + journal เต็ม (capacity + 1024) เคย *หยุด scan* ทั้งที่ไม่มี journal ไม่เคยหยุด → ตอนนี้ **degrade**: scan เดินต่อเหมือนเดิม, journal หยุดที่แถวสุดท้ายและบอก (`overflow`).
+- (medium) capacity ของ journal คำนวณจาก budget ทั้งก้อน (รวม raw) → ใหญ่เกิน ~10× เมื่อเปิด Keep Spectrogram → ใช้เฉพาะสัดส่วน record.
+- (medium) parity ล้ม/seal พังใน `take_frames` ทำให้ `storage.close()` ไม่ถูกเรียก (Grower + block ค้าง) → ปิด storage เสมอ แล้วค่อย raise.
+- (medium) reader บอกไม่ได้ว่าแถวไหนคือ "ที่ recorder เก็บจริง" (แถวหางจาก commit ที่ชนกับ disarm, และ window trim) → `journal.kept` + `reader.kept_rows(kept, window)` ใช้กฎ window เดียวกับ `take_frames` (`window_rows`).
+- (low) frame ใน slot จริงแต่ raw ไม่มี slot ถูกซ่อน (`F_LATE` ทั้งแถว) → ตัดสินต่อ stream (`rec_slot` NONE ก็ต่อเมื่อ record ไม่มี slot).
+- (low) `manifest()` หลัง close พัง → จำ handle ไว้; `update()` ของ reader ในกระบวนการเดียวกัน (from_storage) ใช้ไม่ได้หลัง Grower โต → รองรับ; `_learn` ซ้ำ profile id เมื่ออ่านพลาดกลางคัน → ทำแบบ all-or-nothing; `PROFILE_LOST` ผิดเมื่อ saturation เป็น stand-in แต่ RawCount จริง; parity ว่างเปล่าสำหรับแถวที่ drop และไม่เช็คความยาว list → เข้มขึ้น; parity ก่อน seal ทำให้ล้มเทียมถ้า publish สุดท้ายค้าง → seal ก่อน.
+- (low) `take_frames` อาจบล็อกถึง ~2 s เมื่อ lock ค้าง → seal 0.25 s / abort 0.05 s; `report['journal'].state` เป็น `open` ทั้งที่ถูก abort → ปิด journal ก่อนสรุป; journal block ไม่ถูก `mlock` → ล็อกแบบ best effort.
+
+**ข้อจำกัดที่ยอมรับ (บันทึกไว้).**
+(1) หน่วยความจำของ journal ไม่อยู่ใน `MemoryEstimate` (แถว 144 B + arena 1 KiB ต่อเฟรม; 9.4 MiB สำหรับ 124 Hz × 60 s, 167 MiB สำหรับ 149,000 เฟรม; <1 % ของเฟรมที่มันอธิบาย) — ถ้าจะนับต้องแก้สูตรของ estimate (ทำใน 2B ถ้าเห็นว่าจำเป็น).
+(2) frame ที่ไม่อยู่ใน shared slot (`best_effort` late, หรือ frame ไม่พอดี slot) process อื่นเห็นเป็น `None` — โหมด process ต้องใช้นโยบาย `strict`.
+(3) แถว journal คือทุกเฟรมที่ commit; "เฟรมที่เก็บจริง" ต้องมาจากเจ้าของ (`kept` + window) — ใน 2B ส่งไปกับ event หยุด scan ทาง control pipe.
+(4) `op_ns` ในโหมด journal วัดก่อน publish (เวลา publish ของ journal รายงานแยกใน `storage_report['journal']`).
+
 #### ออกแบบเพิ่มตามข้อ 2 และ 3 (implement ใน 2A.3 / 2B.2)
 
 **Publication lock ถูก kill (ข้อ 2).** ห้ามให้ใครรอ lock ที่เจ้าของตายแล้ว: ทุกการ acquire มี timeout (reader ~100 ms, writer ~50 ms)
@@ -478,9 +508,19 @@ writer เขียน slot ที่ไม่ใช่ "latest" และไม
 | 2A.3 | `python3 tools/journal_stress.py latency --rate 124 --seconds 60` บน Orin กับเฟรม fxo992 จริง: รายงาน p50/p99/p99.9/max ของ stage, publish, lock wait, visibility (เทียบกับตารางของ PC ด้านบน) | ค้าง |
 | 2A.3 | `python3 -m pytest tests/test_journal.py` ชุดเต็มบน Orin (kill ทุกจุด, random kill, hung writer, reader ตายในล็อก; รวม zombie `linux_only`) และ `JOURNAL_STRESS_N=100000` | ค้าง (ผ่านบน Linux x86 WSL) |
 | 2A.3 | ผลของ clock step: `date -s` ย้อนหลังระหว่างล็อกค้าง — publish/poll ต้องคืนใน ≤ ~1 slice (10 ms) + timeout, ไม่ใช่ตามขนาด step | ค้าง |
+| 2A.4 | `HSI_FRAME_ALLOCATOR=shared HSI_RECORDING_JOURNAL=1` กับ `test_frame_store/test_raw_frames/test_scan_memory_controller` และ `python3 -m pytest tests/test_scan_journal.py` บน Orin (รวมทดสอบฆ่า recorder process) | ค้างบน Orin (ผ่านบน Linux x86 WSL Py 3.8: `test_scan_journal` 45 รวม kill 3 seed, `recording_check --kill-at 800` ได้ safe commit 1040 แถวตรงทุกแถว, `/dev/shm` สะอาด) |
+| 2A.4 | `python3 tools/recording_check.py --frames 20000 --rate 124` และ `--kill-at 5000` บน Orin: ทุกแถวตรง, recorder latency (`storage_report['journal']` stage/publish p99.9) กับเฟรม fxo992 จริง | ค้าง |
+| 2A.4 | arena พอสำหรับ scan ที่ saturate หนักจริง (`sat_dropped` ต้องเป็น 0) และ `mlock` ของ journal block บน Orin | ค้าง |
 | 2B.2 | display ring stress บน aarch64 (memory ordering) | ค้าง |
 | 2B | A/B thread vs process ที่ 30/60 s ด้วย fxo992 (line rate, frame-id gap, GUI latency) | ค้าง |
 | 2B | CUDA context สองตัว (GUI + acquisition) RAM/latency | ค้าง |
+
+### 8.2 รายการตรวจสอบก่อน Production Validation (บันทึกตามคำสั่ง 2026-12-21; ไม่แก้ 2A.4 ตอนนี้)
+
+| รายการ | สิ่งที่ต้องตรวจ | ที่มา |
+|---|---|---|
+| **Journal Memory Accounting** | หน่วยความจำของ journal (แถว 144 B + arena 1 KiB ต่อเฟรม, 1–256 MiB; 9.4 MiB @124 Hz × 60 s, 167 MiB @149,000 เฟรม) ยังไม่อยู่ใน `MemoryEstimate` / `MemoryBudget` / lock budget. ก่อน production: ตัดสินใจว่าจะนับเข้า estimate (`estimate_memory`, `with_budget`, `max_scan_seconds`) หรือไม่ โดยวัดบน Orin กับ scan ยาวที่สุดที่ระบบอนุญาต แล้วเทียบกับขอบ RAM จริง; ยืนยันด้วย `storage_report['journal']` | ข้อจำกัดที่ยอมรับของ 2A.4 ข้อ (1) |
+| **End-to-end Publication Latency** | ความหน่วง *จากเฟรมถึงที่ process อื่นมองเห็น*: host stamp ของ commit → reader เห็นแถว publish (ตาราง visibility ของ 2A.3 วัดกับเฟรมสังเคราะห์) ต้องวัดซ้ำกับ recorder จริง (`commit` ครบ: เขียน slot + stage + publish) บน Orin กับ fxo992 124 Hz ทั้งโหมด thread และ process, รายงาน p50/p99/p99.9/max และผลต่อ recorder time (`op_ns` ที่วัดก่อน publish ไม่รวมเวลา publish; รายงานแยกใน `storage_report['journal']` stage/publish) | ข้อจำกัดที่ยอมรับของ 2A.4 ข้อ (4) + 2B |
 
 ## 9. คำถามที่เหลือ (เดิม — ตอบแล้วในข้อ 8)
 
