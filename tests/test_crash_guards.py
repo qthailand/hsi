@@ -88,7 +88,7 @@ def test_closing_the_dialog_joins_the_export_thread(export_dialog, tmp_path):
 
 def test_the_thread_caps_are_set_before_numpy_loads():
     """OPENBLAS/MKL/OMP_NUM_THREADS are read when numpy/sklearn load; set later they do nothing."""
-    tree = ast.parse((ROOT / 'main.py').read_text(encoding='utf-8'))
+    tree = ast.parse((ROOT / 'hsi_app.py').read_text(encoding='utf-8'))
     first_heavy_import = cap_line = None
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):

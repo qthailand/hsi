@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ROOT / "modules"
 APP_LAYERS = {"windows", "widgets", "workers", "controllers", "utils", "config",
-              "QTNarit", "console", "main", "ImageSharpness", "Stage8SMC1", "BiningTools"}
+              "QTNarit", "console", "main", "hsi_app", "ImageSharpness", "Stage8SMC1", "BiningTools"}
 DOC_THRESHOLD = 0.80
 SKIP_FILES = {"conftest.py", "__main__.py"}
 VENDOR_DIRS = {"poa", "ximea"}   # vendor SDK wrappers inside modules/camera; not our API

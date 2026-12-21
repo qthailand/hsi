@@ -511,9 +511,41 @@ writer เขียน slot ที่ไม่ใช่ "latest" และไม
 | 2A.4 | `HSI_FRAME_ALLOCATOR=shared HSI_RECORDING_JOURNAL=1` กับ `test_frame_store/test_raw_frames/test_scan_memory_controller` และ `python3 -m pytest tests/test_scan_journal.py` บน Orin (รวมทดสอบฆ่า recorder process) | ค้างบน Orin (ผ่านบน Linux x86 WSL Py 3.8: `test_scan_journal` 45 รวม kill 3 seed, `recording_check --kill-at 800` ได้ safe commit 1040 แถวตรงทุกแถว, `/dev/shm` สะอาด) |
 | 2A.4 | `python3 tools/recording_check.py --frames 20000 --rate 124` และ `--kill-at 5000` บน Orin: ทุกแถวตรง, recorder latency (`storage_report['journal']` stage/publish p99.9) กับเฟรม fxo992 จริง | ค้าง |
 | 2A.4 | arena พอสำหรับ scan ที่ saturate หนักจริง (`sat_dropped` ต้องเป็น 0) และ `mlock` ของ journal block บน Orin | ค้าง |
+| 2B.0 | `python3 -m pytest tests/test_process_prereqs.py` บน Orin: เฉพาะ clock ข้าม process (CLOCK_MONOTONIC บน aarch64) และ import-light บน Py 3.10 จริง | ค้าง (ผ่านบน Linux x86 WSL: clock + main เบา) |
 | 2B.2 | display ring stress บน aarch64 (memory ordering) | ค้าง |
 | 2B | A/B thread vs process ที่ 30/60 s ด้วย fxo992 (line rate, frame-id gap, GUI latency) | ค้าง |
 | 2B | CUDA context สองตัว (GUI + acquisition) RAM/latency | ค้าง |
+
+### 8.1.1 รายงานปิด Phase 2A (2026-12-21)
+
+**ขอบเขตที่ส่งมอบ (ทั้งหมด commit แล้ว: c0e2fba, 04485f4, 6fb089f).**
+
+| ขั้น | ผลลัพธ์ | โค้ด / test หลัก |
+|---|---|---|
+| 2A.1 | `SharedBlockAllocator` บน `multiprocessing.shared_memory` (มี `mmap` สำรอง), ตรวจ tmpfs, reader attach แบบ read-only โดยไม่แตะ resource tracker, deferred close, chunking ของ handle | `shared_blocks.py`, `shm_backend.py`; `test_shm_backend` 39+14s, `test_shared_blocks` 31+2s |
+| 2A.2 | โปรโตคอล ownership: `blocks`/`attached`/`released`, `unlink_on_ack`, `reader_lost`, sweeper ของ orphan, accounting `remote_held_*` ที่ไม่นับซ้ำ | `shared_blocks.py`; `test_block_ownership` 31+6s |
+| 2A.3 | journal: publication lock, commit record + shadow, กู้ last safe commit, ตัดสิน writer-dead จาก process identity, fault injection ทุกจุด | `journal.py`, `tools/journal_stress.py`; `test_journal` 139 |
+| 2A.4 | `ScanRecorder` publish ทุกเฟรมลง journal (dual write), `RecordingReader`/manifest/`kept_rows`, parity ทุกช่องในเทสต์เดิมด้วย `HSI_RECORDING_JOURNAL=1` | `scan_journal.py`, `tools/recording_check.py`; `test_scan_journal` 45 |
+
+**การตรวจ.** Regression 3 โหมด (Dynamic/Local Preallocated = baseline, Shared, Shared + journal parity) ผ่านทั้งบน Windows Py 3.10 และ 3.13: `test_frame_store` 36 (local) / 35+1s (shared), `test_raw_frames` 63, `test_scan_memory_controller` 17, ครบทั้ง local, `shared:shared_memory`, `shared:mmap`; ชุดเฉพาะของ Phase 2 ผ่านบน Linux x86 (WSL Py 3.8) รวมเคส Linux-only (zombie, sweeper). รีวิวอิสระรวม 4 รอบ (2A.1 …2A.4) ทุก finding ที่ยืนยันแล้วถูกแก้ (2A.3: 23, 2A.4: 16); mutant ของการแก้และของ test ใหม่ถูกฆ่าครบ. Benchmark ของ journal (Windows 124 Hz, 2 MB/เฟรม): publish p50/p99/p99.9 = 15/91/314 µs (Py 3.10).
+
+**ข้อกำหนดที่อนุมัติ — สถานะ.** Q1–Q5 และข้อกำหนดเพิ่ม 8 ข้อ (ตารางข้อ 8) ปิดครบในด้านโค้ดและ test บน PC/Linux x86 ยกเว้นข้อ 3 (display ring, อยู่ใน 2B.2) และ 7 (A/B tool, 2B). ไม่มีการขยาย scope: ไม่แตะ zero-copy binned cube / CUDA IPC.
+
+**ข้อจำกัดที่ยอมรับตลอด 2A (รวม).** (1) journal ที่มี reader มากกว่าหนึ่งตัวซ่อมล็อกที่ reader ตายถือไม่ได้ — ตัดสินใน 2B (ตอนนี้ reader = GUI ตัวเดียว); (2) ไบต์ของ frame ไม่มี checksum (ครอบคลุมด้วยลำดับเขียน); (3) ฆ่าได้เฉพาะระหว่างเขียน commit record ทั้งก้อน; (4) dual write: list ใน recorder ยังเป็นแหล่งความจริง ส่วน journal เป็นสำเนาสำหรับ process อื่น; (5) โหมด process ต้องใช้ slot policy `strict` (frame นอก shared slot อ่านเป็น `None`); (6) `kept_rows`: "เฟรมที่เก็บจริง" มาจากเจ้าของ (`kept` + window) ผ่าน event หยุด scan ใน 2B; (7) `op_ns` โหมด journal วัดก่อน publish; (8) journal ไม่อยู่ใน `MemoryEstimate` → รายการ 8.2.
+
+**เกณฑ์ปิด 2A บน Orin (ไม่บล็อก 2B):** `journal_stress stress --count 100000` + `litmus` บน aarch64 ต้อง 0 error / 0 violation; ชุดที่ค้างอื่นทั้งหมดอยู่ในตาราง 8.1 และ 8.2.
+
+### 8.1.2 ผล 2B.0 (ข้อกำหนดเบื้องต้นของ acquisition process, 2026-12-21)
+
+**main.py เบา (R7).** `spawn` ให้ child import `__main__` ซ้ำ (`runpy.run_path(main.py, run_name="__mp_main__")`) — main.py เดิมโหลด sklearn, PyQt5, pyqtgraph, qdarktheme, `print` และตั้ง `logging.basicConfig` ทุกครั้ง (วัด: ~1 s ต่อ child บน PC และโหลด Qt เข้า acquisition process). แยกเป็น `main.py` (เบา: stdlib อย่างเดียว, 4 ms, ไม่โหลด numpy) + `hsi_app.py` (โค้ด GUI เดิมทั้งหมด ไม่แก้ตรรกะ). `import main` ยังเข้าถึงชื่อทั้งหมดของ `hsi_app` (อ่าน/ตั้ง/ลบถูกส่งต่อ; monkeypatch ใน test เดิมจึงใช้ได้โดยไม่ต้องแก้ ยกเว้น `test_the_thread_caps_...` ที่อ่านไฟล์ซอร์ส ชี้ไป `hsi_app.py` แทน). การรันแอปยังเป็น `python main.py`.
+
+**ฝั่ง engine ไม่มี Qt อยู่แล้ว.** import `modules.acquisition` (engine, recorder, scan_journal, shared_blocks, frame_store), `modules.camera`, `compute_runtime`, `smile`, `dark`, `preprocessing`, `saturation_mask`, `saturation_profile`, `spectral_processing`, `sharpness`, `frame_exchange`, `config` ใน process ใหม่แล้ว `PyQt5`/`pyqtgraph`/`qdarktheme`/`sklearn` ไม่อยู่ใน `sys.modules` (test บังคับ, `CameraPreviewThread`/`CorrectionStatusDisplay` ยัง lazy).
+
+**Pickle.** `AppConfig` (พร้อม `camera_profile` ที่ controller แนบ) และ `CameraProfile` (frozen dataclass + `Path`) pickle ได้ ผ่าน `spawn` จริงแล้วกลับมาเท่ากัน และการ unpickle ไม่โหลด Qt.
+
+**Clock (R5).** `perf_counter_ns` ของ child อยู่ระหว่างค่าของ parent ก่อน/หลัง spawn ทุกครั้ง (3 รอบ) — Windows (QPC) ผ่านทั้ง Py 3.10/3.13, Linux x86 (WSL, CLOCK_MONOTONIC) ผ่าน; ความละเอียดละเอียดกว่า 1 ms. ยังค้างตรวจบน Orin.
+
+**R9 แก้แล้ว (ผู้ใช้อนุมัติ 2026-12-21).** ในโค้ดเดิม `OPENBLAS/MKL/OMP_NUM_THREADS=2` ถูกตั้งหลัง `import sklearn` จึงไม่มีผล (วัดบน Py 3.10: openblas 24 เธรด). ตอนนี้ `hsi_app.py` ตั้งสามค่านี้เหนือ import ทุกตัว (ค่า GUI คง 2 เธรดตามเจตนาเดิม; วัดหลังแก้: openblas/openmp/mkl = 2 ทั้ง Py 3.10 และ 3.13; `test_the_thread_caps_...` ผ่าน). **การสืบทอด env:** child ที่ `spawn` สืบทอด `os.environ` ของ parent ตอน `Process.start()` ดังนั้นก่อนตั้ง cap `hsi_app` เก็บค่าเดิมไว้ที่ `HSI_ORIG_<ชื่อ>` และใส่ marker `HSI_GUI_BLAS_CAP`; `modules/acquisition/process_env.py` คำนวณ env ของ acquisition process: (1) `HSI_ACQ_BLAS_THREADS=N` ถ้ามี (ตัวเลือกสำหรับ benchmark ตัวเดียว ไม่มี UI/config เพิ่ม), (2) ไม่งั้นค่าที่ GUI ถูกเริ่มด้วย (หรือถอดตัวแปรออก = ค่า default ของไลบรารี), (3) ไม่ได้เริ่มผ่าน GUI → ตามที่เป็น. **acquisition ไม่ถูกบังคับให้ใช้ 2 เธรด** — ค่าที่เหมาะต้องตัดสินด้วย benchmark ภายหลัง (รายการ 8.2). `child_environment()` ใส่ env รอบ `Process.start()` (ก่อน child import numpy) แล้วคืนค่าเดิม; marker ไม่รั่วเข้า child.
 
 ### 8.2 รายการตรวจสอบก่อน Production Validation (บันทึกตามคำสั่ง 2026-12-21; ไม่แก้ 2A.4 ตอนนี้)
 
@@ -521,6 +553,7 @@ writer เขียน slot ที่ไม่ใช่ "latest" และไม
 |---|---|---|
 | **Journal Memory Accounting** | หน่วยความจำของ journal (แถว 144 B + arena 1 KiB ต่อเฟรม, 1–256 MiB; 9.4 MiB @124 Hz × 60 s, 167 MiB @149,000 เฟรม) ยังไม่อยู่ใน `MemoryEstimate` / `MemoryBudget` / lock budget. ก่อน production: ตัดสินใจว่าจะนับเข้า estimate (`estimate_memory`, `with_budget`, `max_scan_seconds`) หรือไม่ โดยวัดบน Orin กับ scan ยาวที่สุดที่ระบบอนุญาต แล้วเทียบกับขอบ RAM จริง; ยืนยันด้วย `storage_report['journal']` | ข้อจำกัดที่ยอมรับของ 2A.4 ข้อ (1) |
 | **End-to-end Publication Latency** | ความหน่วง *จากเฟรมถึงที่ process อื่นมองเห็น*: host stamp ของ commit → reader เห็นแถว publish (ตาราง visibility ของ 2A.3 วัดกับเฟรมสังเคราะห์) ต้องวัดซ้ำกับ recorder จริง (`commit` ครบ: เขียน slot + stage + publish) บน Orin กับ fxo992 124 Hz ทั้งโหมด thread และ process, รายงาน p50/p99/p99.9/max และผลต่อ recorder time (`op_ns` ที่วัดก่อน publish ไม่รวมเวลา publish; รายงานแยกใน `storage_report['journal']` stage/publish) | ข้อจำกัดที่ยอมรับของ 2A.4 ข้อ (4) + 2B |
+| **BLAS threads ของ acquisition process** | ตอนนี้ใช้ค่าที่ GUI ถูกเริ่มด้วย (หรือ default ของไลบรารี) ไม่ใช่ 2; วัด line rate / GUI latency ที่ `HSI_ACQ_BLAS_THREADS` = 1, 2, 4, default บน PC และ Orin แล้วตัดสินค่า | R9 (2B.0) |
 
 ## 9. คำถามที่เหลือ (เดิม — ตอบแล้วในข้อ 8)
 

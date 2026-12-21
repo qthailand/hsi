@@ -1,165 +1,58 @@
-# %%
-"""HSI System entry point."""
+"""HSI System entry point.
 
+This file is **light on purpose**: with the ``spawn`` start method (Windows and the acquisition process of
+Phase 2B) every child process re-imports the ``__main__`` module, here ``main.py``. If it imported Qt,
+sklearn, pyqtgraph or qdarktheme at the top (as it used to), each child would load all of them, print and
+configure logging again. The application itself is :mod:`hsi_app`; this module only starts it::
 
+    python main.py
+
+For code and tests that use ``import main`` the names of :mod:`hsi_app` (``install_excepthook``,
+``apply_app_icon``, ``_reporter`` ...) are still reachable here: reading, assigning and deleting one of them
+is forwarded to :mod:`hsi_app` (which is imported on first use).
+"""
 from __future__ import annotations
-import sklearn
-from modules.ui_kit.theme import ACCENT_DARK, PLOT_BACKGROUND, PLOT_FOREGROUND, dashboard_stylesheet
-from PyQt5.QtWidgets import QApplication, QMessageBox
-from PyQt5.QtGui import QColor, QIcon, QPalette
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
-import pyqtgraph as pg
-import qdarktheme
-import traceback
-import logging
-import os
+
+import importlib
 import sys
-from pathlib import Path
-# Thread caps for the BLAS/OpenMP pools: read once when numpy/sklearn load, so they must be
-# set before any of the imports below.
-os.environ["OPENBLAS_NUM_THREADS"] = "2"
-os.environ["MKL_NUM_THREADS"] = "2"
-os.environ["OMP_NUM_THREADS"] = "2"
+import traceback
+import types
 
-print(sys.getswitchinterval())
+_APP_MODULE = "hsi_app"
+_OWN = frozenset({"main", "importlib", "sys", "traceback", "types", "annotations"})
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger(__name__)
+def _app() -> types.ModuleType:
+    return importlib.import_module(_APP_MODULE)
 
 
-class _ErrorReporter(QObject):
-    """Shows uncaught-exception messages in the GUI thread, whichever thread raised."""
-
-    report = pyqtSignal(str)
-
-    def __init__(self):
-        super().__init__()
-        self._boxes = []        # open messages, kept referenced while shown
-        # Queued even from the GUI thread: the hook may run inside a paint or another slot.
-        self.report.connect(self._show, Qt.QueuedConnection)
-
-    def _show(self, text: str):
-        """Show ``text`` in a non-modal box; the event loop (and an in-RAM scan) goes on."""
-        box = QMessageBox(QMessageBox.Critical, "Unexpected Error",
-                          "An unexpected error occurred. The application keeps running; "
-                          "save your scan data.\n\n" + text)
-        box.setModal(False)
-        box.finished.connect(lambda *_: self._boxes.remove(box))
-        self._boxes.append(box)
-        box.show()
+def main() -> None:
+    """Start the application (imports the GUI stack here, not at import of this module)."""
+    _app().main()
 
 
-_reporter = None
+class _EntryModule(types.ModuleType):
+    """This module, forwarding every name it does not define to :mod:`hsi_app`."""
+
+    def __getattr__(self, name):                          # only reached when the name is not here
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(_app(), name)
+
+    def __setattr__(self, name, value):
+        if name in _OWN or (name.startswith("__") and name.endswith("__")):
+            super().__setattr__(name, value)
+        else:
+            setattr(_app(), name, value)
+
+    def __delattr__(self, name):
+        if name in _OWN or (name.startswith("__") and name.endswith("__")):
+            super().__delattr__(name)
+        else:
+            delattr(_app(), name)
 
 
-def _excepthook(exc_type, exc, tb):
-    """Log an uncaught exception and report it instead of aborting the process.
-
-    With PyQt5 >= 5.5 an exception escaping a slot calls ``qFatal`` unless
-    ``sys.excepthook`` is replaced, which would lose a scan that is only in RAM.
-    """
-    if issubclass(exc_type, KeyboardInterrupt):
-        sys.__excepthook__(exc_type, exc, tb)
-        return
-    logger.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
-    if _reporter is not None:
-        _reporter.report.emit("".join(traceback.format_exception_only(exc_type, exc)).strip())
-
-
-def install_excepthook():
-    """Route uncaught exceptions to :func:`_excepthook` (call in the GUI thread, before the event loop)."""
-    global _reporter
-    if _reporter is None:
-        _reporter = _ErrorReporter()
-    sys.excepthook = _excepthook
-
-
-def _init_pyqtgraph_theme():
-    """Configure pyqtgraph defaults to match the dashboard card colours.
-
-    Must be called before any PlotWidget is constructed.
-    """
-    pg.setConfigOptions(
-        antialias=True,
-        background=PLOT_BACKGROUND,
-        foreground=PLOT_FOREGROUND,
-    )
-    _disable_auto_si_prefix()
-
-
-def _disable_auto_si_prefix():
-    """Every pyqtgraph axis shows its values as they are: no SI rescaling of the ticks with an
-    ``(x0.001)`` / ``(x1e+03)`` note on the label (hard to read). Idempotent."""
-    if getattr(pg.AxisItem, "_hsi_no_si_prefix", False):
-        return
-    original_init = pg.AxisItem.__init__
-
-    def __init__(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self.enableAutoSIPrefix(False)
-
-    pg.AxisItem.__init__ = __init__
-    pg.AxisItem._hsi_no_si_prefix = True
-
-
-APP_ICON = Path(__file__).resolve().parent / "assets" / "logo_narit_psu_square.ico"
-APP_USER_MODEL_ID = "NARIT.PSU.HSISystem"
-
-
-def set_taskbar_identity() -> None:
-    """Windows: an AppUserModelID of its own, so the taskbar groups and shows this app with its
-    icon instead of python.exe's. Before the first window; nothing elsewhere."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
-    except Exception:                                   # an older shell: the python.exe icon stays
-        pass
-
-
-def apply_app_icon(app, path: Path = APP_ICON) -> bool:
-    """The NARIT / PSU icon for every window and dialog (title bar, taskbar, Alt+Tab)."""
-    if not Path(path).is_file():                       # a QIcon of a missing file is not null
-        return False
-    icon = QIcon(str(path))
-    if not icon.availableSizes():
-        return False
-    app.setWindowIcon(icon)
-    return True
-
-
-def main():
-    install_excepthook()
-    from modules.compute_runtime import initialize_compute
-    initialize_compute()
-    _init_pyqtgraph_theme()
-    from modules.acquisition.shm_backend import sweep_at_startup
-    sweep_at_startup()          # shared-memory names a crashed run left in /dev/shm (Linux only)
-
-    set_taskbar_identity()
-    app = QApplication(sys.argv)
-    apply_app_icon(app)
-    app.setStyle("Fusion")
-    app.setStyleSheet(dashboard_stylesheet(qdarktheme.load_stylesheet("dark")))
-    palette = app.palette()
-    # MDI title bars and other Fusion highlights
-    palette.setColor(QPalette.Highlight, QColor(ACCENT_DARK))
-    app.setPalette(palette)
-
-    from windows.main_window import MainWindow
-
-    # remember camera/stage settings for the next start
-    main_win = MainWindow(persist_settings=True)
-    main_win.resize(1400, 900)
-    main_win.show()
-
-    sys.exit(app.exec_())
+sys.modules[__name__].__class__ = _EntryModule
 
 
 if __name__ == "__main__":

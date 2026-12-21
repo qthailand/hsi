@@ -9,7 +9,7 @@ program. The list of modules, what each requires and how to start it is generate
 ## Layers
 
 ```
- main.py ──► windows/          application shell (MainWindow, ScanWindow, integrations, registry)
+ main.py ──► hsi_app.py ──► windows/          application shell (MainWindow, ScanWindow, integrations, registry)
                 │  uses
                 ▼
             controllers/       ScanController: wires widgets <-> acquisition thread <-> stage

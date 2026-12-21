@@ -1,6 +1,10 @@
 # Scan frame storage: preallocated, RAM-resident (Phase 1) and the way to shared memory (Phase 2)
 
 Status: Phase 1 implemented (architecture review: conditionally approved, 10 adjustments applied).
+Phase 2A (shared storage, ownership, journal, recorder on the journal) implemented and closed on the
+development side 2026-12-21: see the sections *Shared blocks*, *Ownership protocol*, *Journal* and *Recording on the
+journal* below and the closing report in `docs/phase2_architecture.md`. Phase 2B (process isolation) is next; the
+Orin checks are listed in section 8.1 / 8.2 there.
 Code: `modules/acquisition/frame_store.py`, `memory_guard.py`, `recorder.py` (`begin` / `commit` /
 `abort`), `engine.py` (acquisition loop), `thread.py` (`MemoryPreparation`),
 `controllers/scan_controller.py` (Preparing memory, capacity, incomplete scans).
@@ -20,7 +24,7 @@ It does not by itself remove GIL contention, and frame loss is not its only meas
 | Allocation | `LocalBlockAllocator` → `MappedBlock`: anonymous `mmap` (`MAP_PRIVATE | MAP_ANONYMOUS`; on Windows a pagefile-backed section), page-aligned; no path argument exists | **Phase 2A.1, implemented:** `SharedBlockAllocator` (`shared_blocks.py`) over `shm_backend.py`: `multiprocessing.shared_memory` (named file mapping on Windows, tmpfs on `/dev/shm` on Linux, checked) with an `mmap` fallback; `handle` = `BlockHandle(name, nbytes)`; readers `attach` read-only |
 | Ownership | `BlockRegistry` (`REGISTRY`): every mapping alive, by store or by views; `weakref.finalize` on the mapping | Per process. Creator `unlink`s once every planned reader acknowledged (`unlink_on_ack`); reader mappings are counted apart (`attached_*`), never in `mapped_bytes`, so one block is not counted twice; a sweeper removes what a crash left (Linux; Windows needs none). *2A.1 done; the release handshake is 2A.2.* |
 | Storage | `FrameStore`: fixed-shape slots in blocks, taken in order, never reused; `Grower` adds blocks under a budget; `PreparedStorage` | The same, created by the acquisition process; readers attach blocks by handle |
-| Publication + synchronization | `ScanRecorder` transaction: `begin` reserves slots and records the generation; `commit` publishes data and metadata under one lock, metadata first, the frame last | A cross-process journal: a shared commit counter (written after the data, with a memory barrier or a seqlock) and per-frame metadata in shared int64 arrays; new block handles announced through a queue. **Swapping the allocator alone is not enough.** |
+| Publication + synchronization | `ScanRecorder` transaction: `begin` reserves slots and records the generation; `commit` publishes data and metadata under one lock, metadata first, the frame last | **Phase 2A.3 + 2A.4, implemented:** a cross-process journal (`journal.py`): rows written completely, a commit record published under a lock (the lock is the memory barrier on x86 and aarch64), recovery of the last safe commit after a kill; `ScanRecorder` publishes every committed frame on it (`scan_journal.py`) and keeps its lists as the source of truth; block handles travel in a manifest / the ownership protocol. **Swapping the allocator alone was not enough.** |
 
 ## One frame (acquisition thread, the only writer)
 
@@ -218,7 +222,7 @@ dicts (<= 4096 bytes; many handles are chunked, no frame data ever travels) over
   in `mapped_bytes` (the same pages). `estimate_memory` reports them (`MemoryEstimate.remote_held`) and does not
   count them as reclaimable while this process still maps them: letting go here would not free the RAM.
   A block only the reader maps is already outside `mapped_bytes`, so nothing is subtracted twice.
-* **Sweeper:** `shm_backend.sweep_at_startup()` runs when the GUI starts (`main.py`) and is to run before an
+* **Sweeper:** `shm_backend.sweep_at_startup()` runs when the GUI starts (`hsi_app.main()`, started by `main.py`) and is to run before an
   acquisition process creates its first block (2B). It never raises, does nothing on Windows, and never touches
   the names of a live process (identity = pid + start ticks).
 
