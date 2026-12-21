@@ -289,6 +289,7 @@ class Layout:
 
     @property
     def nbytes(self) -> int:
+        """Size of the whole block in bytes."""
         return self.total_words * 8
 
 
@@ -422,10 +423,12 @@ class _Core:
 
     @property
     def generation(self) -> int:
+        """The generation counter (bumped by every ``reset``) a reader compares to notice a new recording."""
         return int(self._h[H_GENERATION])
 
     @property
     def writer_stamp(self) -> tuple:
+        """``(pid, start time)`` of the writer, which identifies its process even after the pid is reused."""
         return int(self._h[H_WRITER_PID]), int(self._h[H_WRITER_START])
 
     # -- rows ----------------------------------------------------------------------------
@@ -609,14 +612,17 @@ class JournalWriter(_Core):
 
     @property
     def published(self) -> int:
+        """Rows visible to readers."""
         return self._published
 
     @property
     def unpublished(self) -> int:
+        """Rows staged but not yet published."""
         return self._staged - self._published
 
     @property
     def state(self) -> str:
+        """The journal's state by name (open, sealed, aborted...)."""
         return STATE_NAMES[self._state]
 
     @property
@@ -892,6 +898,7 @@ class JournalReader(_Core):
 
     @property
     def writer_dead(self) -> bool:
+        """True once a wait found the writer's process gone."""
         return self._dead is not None
 
     def _writer_alive(self) -> bool:

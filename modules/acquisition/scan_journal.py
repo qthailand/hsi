@@ -375,6 +375,7 @@ class RecordingJournal:
         return None if self.writer is None else self.writer.block
 
     def summary(self) -> dict:
+        """Counters and latency statistics of the journal, frozen at close."""
         if self._final is not None:
             return self._final
         from .recorder import latency_stats
@@ -422,6 +423,7 @@ class SlotView:
         return len(self.arrays)
 
     def add(self, array) -> None:
+        """Append a read-only view of ``array``."""
         view = array.view()
         view.flags.writeable = False
         self.arrays.append(view)
@@ -519,6 +521,7 @@ class RecordingReader:
 
     @property
     def readable(self) -> int:
+        """Rows a reader may read now."""
         return self.reader.readable
 
     def _rows(self, start: int, stop: int) -> np.ndarray:

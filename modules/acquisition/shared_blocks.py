@@ -53,10 +53,12 @@ class BlockHandle:
     nbytes: int
 
     def encode(self) -> str:
+        """``name:nbytes``, the text form that goes into a control message."""
         return f"{self.name}:{self.nbytes}"
 
     @staticmethod
     def decode(text: str) -> "BlockHandle":
+        """Parse :meth:`encode`'s text (``ValueError`` if it is not one)."""
         name, _, size = text.rpartition(":")
         if not name or not size.isdigit():
             raise ValueError(f"not a block handle: {text!r}")
@@ -119,9 +121,11 @@ class HandleAssembler:
 
     @property
     def pending(self) -> bool:
+        """True while a batch of handles is partly received."""
         return self._batch is not None
 
     def missing(self) -> list:
+        """Indices of the parts of the pending batch not received yet."""
         return [i for i in range(self._total) if i not in self._parts] if self.pending else []
 
     def add(self, message: dict):
@@ -177,6 +181,7 @@ class SharedBlock(MappedBlock):
 
     @property
     def unlinked(self) -> bool:
+        """True once the block's name has been removed."""
         return self._segment.unlinked
 
     def unlink(self) -> bool:
