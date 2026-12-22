@@ -97,6 +97,13 @@ class FlatFieldFrame:
         self.factors = factors
 
 
+def acquisition_mode() -> str:
+    """``"thread"`` (default: the camera and engine run in this process) or ``"process"`` (in a separate acquisition
+    process, Phase 2B): ``HSI_ACQUISITION_MODE``. Anything else is ``"thread"``."""
+    value = (os.getenv("HSI_ACQUISITION_MODE") or "thread").strip().lower()
+    return value if value in ("thread", "process") else "thread"
+
+
 def _storage_mode(controller) -> str:
     """The ``record_storage`` setting of ``controller`` (``"dynamic"`` without a config)."""
     return str(getattr(getattr(controller, "config", None), "record_storage", "dynamic") or "dynamic")
@@ -159,6 +166,7 @@ class ScanController:
     _range_dirty = False                # a user edit is waiting for the worker's answer
     _range_saved = None                 # user range the worker applied, written by _save_settings
     _range_bands = ()                   # kept bins (k0, k1) or None, for the sharpness reset; () = none seen
+    process_mode = False                # True when the camera and engine run in the acquisition process (see __init__)
 
     def __init__(self, win, config: AppConfig, persist_settings: bool = False):
         """Open the camera, wire the window and start the live preview.
@@ -177,14 +185,29 @@ class ScanController:
 
         self.backend = None
         self.preview_thread = None
+        self.process_mode = acquisition_mode() == "process"
         self.disable_camera = _env_enabled("HSI_DISABLE_CAMERA", False)
         self.disable_preview_thread = _env_enabled("HSI_DISABLE_PREVIEW_THREAD", False)
 
         # ── camera backend factory (config.camera_backend: poa | genicam | ximea) ──
-        from modules.camera import create_backend
-        self.backend = create_backend(self.config)
+        if self.process_mode:
+            # The camera belongs to the acquisition process: the GUI holds a stand-in for it (BackendProxy) and the
+            # engine's Qt face (AcquisitionProxy) - the same attributes and signals the rest of this class uses.
+            from modules.acquisition import AcquisitionProxy
+            from modules.acquisition.host import HostSpec
+            # (``config._process_backend``: a tests/tools hook to run on a synthetic camera instead of ``camera_backend``)
+            backend_spec = getattr(self.config, "_process_backend", None) or {"kind": "config"}
+            self.preview_thread = AcquisitionProxy(HostSpec(config=self.config, backend=backend_spec))
+            try:
+                self.backend = self.preview_thread.connect_camera()
+            except BaseException:
+                self.preview_thread.shutdown(5.0)         # no camera: do not leave an idle acquisition process behind
+                raise
+        else:
+            from modules.camera import create_backend
+            self.backend = create_backend(self.config)
 
-        self.backend.open()
+            self.backend.open()
 
         # ── camera profile: this camera's dark / smile / wavelength folders (model + serial,
         #    known after open); the engine and the calibration windows read it from the config ──
@@ -197,10 +220,11 @@ class ScanController:
         self._dark_provenance: dict = {}        # header keys of the active dark (file, temperature, frames)
 
         # ── preview thread ───────────────────────────────────────
-        from modules.acquisition import CameraPreviewThread
+        if not self.process_mode:
+            from modules.acquisition import CameraPreviewThread
 
-        self.preview_thread = CameraPreviewThread(self.backend, config=config,
-                                                  profile=bool(getattr(config, "profile_timing", True)))
+            self.preview_thread = CameraPreviewThread(self.backend, config=config,
+                                                      profile=bool(getattr(config, "profile_timing", True)))
         self.preview_thread.saturation_ceiling_ready.connect(self._on_saturation_ceiling)
         self.preview_thread.frame_ready.connect(self.on_preview_frame)
         self.preview_thread.frame_stages_ready.connect(self.win.save_frame_stages)
@@ -305,6 +329,8 @@ class ScanController:
             info = self.backend.info
             if tuple(profile.frame_shape) != (info.height, info.width):
                 self.backend.close()
+                if self.process_mode:
+                    self.preview_thread.shutdown(5.0)
                 raise ValueError("Default wavelength calibration geometry differs from camera; select a compatible profile/config")
         self._try_set_camera_bit_depth()
         self._setup_cooling()
@@ -375,6 +401,8 @@ class ScanController:
 
     def reload_spectral_resolution(self) -> None:
         """Re-read the stored FWHM (after a new one was saved); applied once no scan is running."""
+        if self._refuse_in_process_mode("Reloading the spectral resolution"):
+            return
         self.preview_thread.request_resolution_reload()
 
     def load_smile_model(self, path: str) -> None:
@@ -1267,6 +1295,8 @@ class ScanController:
 
     def open_saturation_measurement(self):
         """Open the saturation level calibration window (not while scanning or capturing a dark)."""
+        if self._refuse_in_process_mode("Saturation level measurement"):
+            return None
         if self.state != self.PREVIEW or self.preview_thread is None or self.dark_lib.is_collecting:
             self.win.set_status("Saturation level: measure while the live preview runs (no scan, no dark capture)")
             return None
@@ -1373,7 +1403,20 @@ class ScanController:
             reload()
         self._refresh_saturation_card()
 
+    def _refuse_in_process_mode(self, feature: str) -> bool:
+        """In process mode, say that ``feature`` is not available yet (recording, dark capture and the camera
+        measurements follow in Phase 2B.4) and return True."""
+        if not self.process_mode:
+            return False
+        message = f"{feature} is not available in process mode yet (HSI_ACQUISITION_MODE=thread has it)"
+        logger.warning(message)
+        self.win.set_status(message)
+        return True
+
     def start_dark_capture(self):
+        if self._refuse_in_process_mode("Dark capture"):
+            self.win.dark_panel.set_idle()
+            return
         if self.state == self.SCANNING or self._saturation_measuring:
             return
         try:
@@ -1730,6 +1773,7 @@ class ScanController:
 
     def start_scan(self):
         """Begin a scan sequence.
+        (Process mode: refused with a message - recording through the process follows in 2B.4.)
 
         Lifecycle:
             1. Guard — reject if dark capture is in progress
@@ -1748,6 +1792,8 @@ class ScanController:
         this prevents the first frames from being captured before the stage
         has actually begun moving.
         """
+        if self._refuse_in_process_mode("Scanning"):
+            return
         if self.dark_lib.is_collecting:
             self.win.dark_panel.set_error("Finish dark capture first")
             return
@@ -2774,6 +2820,28 @@ class ScanController:
     #  Cleanup
     # ══════════════════════════════════════════════════════════════
 
+    def reconnect_camera(self) -> None:
+        """Process mode: close the camera and open it again (after it was lost or unplugged), restart the preview and
+        re-apply the camera settings shown in the window. The acquisition process is reused, or replaced if it died.
+
+        Raises:
+            RuntimeError: not in process mode, a scan or dark capture is running, or the camera cannot be opened (the
+                preview stays stopped; call again once it is back).
+        """
+        if not self.process_mode:
+            raise RuntimeError("reconnect_camera is for process mode; the thread mode opens its camera once")
+        if self.state == self.SCANNING or self.dark_lib.is_collecting:
+            raise RuntimeError("Stop the scan or dark capture before reconnecting the camera")
+        self.preview_thread.stop()
+        self.backend = self.preview_thread.reconnect_camera()
+        self.dark_reference = None
+        self._apply_backend_limits()
+        self._apply_bin_options_and_initial_bin()
+        self._set_state(self.PREVIEW)
+        self._poll_temperature(time.time())
+        self.apply_params()
+        self.preview_thread.start()
+
     def cleanup(self):
         logger.info("ScanController cleanup started")
         self._closing = True
@@ -2811,7 +2879,12 @@ class ScanController:
             logger.warning("Stage cleanup error: %s", e)
 
         try:
-            if self.preview_thread is not None:
+            if self.preview_thread is not None and self.process_mode:
+                # The acquisition process owns the camera: end it (engine stop, camera close, process exit).
+                self.preview_thread.shutdown(timeout=15.0)
+                self.preview_thread = None
+                self.backend = None
+            elif self.preview_thread is not None:
                 if not self.preview_thread.stop(timeout_ms=2000):
                     # Worker still owns the camera; its finally block closes it.
                     logger.error("Preview thread still running; window close deferred")

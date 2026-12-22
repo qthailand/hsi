@@ -3,16 +3,17 @@
 ``SyntheticCamera`` is a complete :class:`~modules.camera.AbstractCameraBackend`: frame ``i`` is filled with
 the value ``i`` (so ordering and loss can be checked), at a fixed rate paced against absolute deadlines (no
 drift). It needs no SDK and no hardware. ``fail_open`` makes ``open()`` raise, to exercise
-the error path of a camera that cannot start; ``closed_marker`` is a file written when the camera is closed.
+the error path of a camera that cannot start; ``closed_marker`` is a file written when the camera is closed;
+``cooling`` gives it a settable target temperature; ``lose_after`` makes every read fail after that many frames
+(a camera that was unplugged); ``open_marker`` is a file written on every ``open``.
 """
 from __future__ import annotations
 
 import time
-from types import SimpleNamespace
-
 import numpy as np
 
 from modules.camera import AbstractCameraBackend
+from modules.camera.base import CameraBackendInfo
 
 ROWS, COLUMNS = 40, 120
 
@@ -21,8 +22,15 @@ class SyntheticCamera(AbstractCameraBackend):
     """Deterministic frames at ``rate_hz``; see the module docstring."""
 
     def __init__(self, rate_hz: float = 100.0, rows: int = ROWS, columns: int = COLUMNS, fail_open: bool = False,
-                 closed_marker: str | None = None):
+                 closed_marker: str | None = None, cooling: bool = False, lose_after: int | None = None,
+                 open_marker: str | None = None):
         super().__init__()
+        self.cooling = bool(cooling)
+        self.lose_after = lose_after
+        self.open_marker = open_marker
+        self.opens = 0
+        self.gain = 0
+        self._target = None
         self.rate_hz = float(rate_hz)
         self.rows, self.columns = int(rows), int(columns)
         self.fail_open = bool(fail_open)
@@ -37,6 +45,10 @@ class SyntheticCamera(AbstractCameraBackend):
         if self.fail_open:
             raise RuntimeError("synthetic camera: cannot open")
         self.closed = False
+        self.opens += 1
+        if self.open_marker:
+            with open(self.open_marker, "a") as marker:
+                marker.write("open\n")
 
     def _close_device(self):
         self.closed = True
@@ -53,12 +65,51 @@ class SyntheticCamera(AbstractCameraBackend):
             wait = (self._next_ns - time.perf_counter_ns()) / 1e9
             if wait > 0:
                 time.sleep(wait)
+        if self.lose_after is not None and self.index >= self.lose_after:
+            raise RuntimeError("synthetic camera: the device was lost")
         self.index += 1
         return np.full((self.rows, self.columns // self.bin), self.index % 60000, np.uint16)
 
     def set_params(self, gain, exposure_ms):
         """Remember the exposure (gain has no effect)."""
         self.exposure_ms = float(exposure_ms)
+        self.gain = int(gain)
+
+    def model_name(self):
+        """A fixed model name."""
+        return "Synthetic"
+
+    def serial_number(self):
+        """A fixed serial number."""
+        return "SYN-0001"
+
+    bit_depth = 12
+
+    def sensor_bit_depth(self):
+        """12 bits."""
+        return 12
+
+    def cooling_supported(self):
+        """True with ``cooling=True``."""
+        return self.cooling
+
+    def target_temperature_range(self):
+        """``(-20, 30)`` with cooling, else ``None``."""
+        return (-20.0, 30.0) if self.cooling else None
+
+    def get_target_temperature(self):
+        """The last target set (cooling only)."""
+        return self._target
+
+    def cooling_state(self):
+        """``"stable"`` with a target, else ``None``."""
+        return "stable" if self._target is not None else None
+
+    def set_target_temperature(self, temp_c):
+        """Remember the target (cooling only)."""
+        if not self.cooling:
+            raise RuntimeError("This camera has no settable target temperature")
+        self._target = float(temp_c)
 
     def frame_rate(self):
         """The configured rate in Hz."""
@@ -68,7 +119,8 @@ class SyntheticCamera(AbstractCameraBackend):
         """Any bin is accepted; the frame width follows it."""
         self.bin = int(bin_value)
 
-    info = property(lambda s: SimpleNamespace(height=s.rows, width=s.columns // s.bin, bit_depth=12))
+    info = property(lambda s: CameraBackendInfo(camera_id=0, bit_depth=12, pixel_size=1.0, width=s.columns // s.bin,
+                                                height=s.rows, image_format="synthetic"))
     exposure_range_us = property(lambda s: (1, 100000))
     gain_range = property(lambda s: (0, 100))
     current_bin = property(lambda s: s.bin)

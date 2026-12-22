@@ -8,6 +8,8 @@
 * :class:`AcquisitionProxy` - the same engine in a separate *process* (shared-memory display ring, blobs,
   control pipes: :mod:`.host`, :mod:`.host_process`, :mod:`.display_ring`, :mod:`.blob_pool`) with the signals
   of :class:`CameraPreviewThread` (lazy; needs PyQt5).
+  The camera is owned by that process; the GUI holds :class:`~modules.acquisition.backend_proxy.BackendProxy`,
+  a stand-in that reads from the process's descriptor and status (no Qt).
 * :class:`CorrectionStatusDisplay` - Dark and Smile status cards fed from the engine's
   ``correction_status`` dict (lazy; needs PyQt5).
 * :class:`ScanRecorder` - thread-safe "record every frame" buffers.
@@ -47,7 +49,7 @@ __all__ = [
     "AcquisitionEngine", "AcquisitionSink", "AcquisitionProxy", "CameraPreviewThread", "ScanRecorder",
     "ScanSession", "ScanOutcome", "StageProfiler", "CorrectionStatusDisplay",
 ]
-__requires__ = ("camera", "dark", "frame_exchange", "preprocessing", "saturation_mask", "saturation_profile", "sharpness", "smile",
+__requires__ = ("camera", "contracts", "dark", "frame_exchange", "preprocessing", "saturation_mask", "saturation_profile", "sharpness", "smile",
                 "spectral_processing", "status_card")
 # CorrectionStatusDisplay is a QObject (two StatusCards), not a QWidget, so it is not listed.
 __widgets__ = ()

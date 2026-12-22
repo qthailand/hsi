@@ -23,6 +23,11 @@ ring, the blob pool and the outbox.
 (newest wins, the writer drops a frame rather than wait) and large payloads through the :mod:`blob pool
 <modules.acquisition.blob_pool>` (bounded, never blocks): a GUI that stops reading costs acquisition nothing.
 
+The camera belongs to this process (2B.3): ``connect`` builds the backend and opens it (the *descriptor* goes back in
+the reply), the engine is created once on it and runs on a worker thread per ``start``; ``disconnect`` stops the engine
+and closes the camera. Whatever the GUI used to read from the backend and the engine on its own thread comes as the
+coalesced ``status`` event (about 2 Hz, and at once after a bin or parameter change).
+
 Data conventions:
     The camera is built from ``HostSpec.backend``: ``{"kind": "synthetic", "args": {...}}`` (no hardware),
     ``{"kind": "config"}`` (``create_backend(spec.config)``) or ``{"kind": "factory", "target": "pkg.mod:callable",
@@ -46,7 +51,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import ipc, sink_codec
-from .blob_pool import BlobPoolFull, BlobSender
+from .blob_pool import BlobError, BlobPoolFull, BlobReceiver, BlobSender
+from .camera_status import CAMERA_READINGS, describe_backend, fit, status_of
 from .display_ring import OVERSIZE, PUBLISHED, DisplayRingWriter, GenerationMismatch
 from .engine import AcquisitionEngine, AcquisitionSink
 from .ipc import Channel, ChannelClosed, Message, ProtocolError
@@ -76,6 +82,17 @@ class HostSpec:
     blob_ttl_s: float = 30.0
 
 
+def _range(value):
+    """``None`` or ``(low, high)`` of two floats."""
+    if value is None:
+        return None
+    low, high = value
+    return (float(low), float(high))
+
+
+_CONVERTERS = {"int": int, "float": float, "bool": bool, "range": _range, "list": lambda v: [str(x) for x in v]}
+
+
 def build_backend(backend: dict, config=None):
     """The camera backend described by ``backend`` (see the module docstring)."""
     kind = str(backend.get("kind", "synthetic"))
@@ -100,6 +117,9 @@ class _HostSink(AcquisitionSink):
         self._host = host
         self.frames = 0
         self.fps = 0.0
+        self._last_error = None
+        self._last_error_at = 0.0
+        self.errors_suppressed = 0
 
     def frame(self, frame, fps, timestamp):
         """Count the display frame and publish it in the ring (the frame itself stays in this process)."""
@@ -108,8 +128,15 @@ class _HostSink(AcquisitionSink):
         self._host.publish_display(frame, fps, timestamp)
 
     def error(self, message):
-        """Forward an engine failure to the GUI as a fatal ``error`` event."""
-        self._host.emit_error("camera", str(message), fatal=True)
+        """Forward an engine failure to the GUI as a fatal ``error`` event (the same text at most once a second: a
+        camera that fails on every read must not flood the pipe)."""
+        now = time.perf_counter()
+        text = str(message)
+        if text == self._last_error and now - self._last_error_at < 1.0:
+            self.errors_suppressed += 1
+            return
+        self._last_error, self._last_error_at = text, now
+        self._host.emit_error("camera", text, fatal=True)
 
     def saturation_ceiling(self, ceiling):
         """Forward (an array goes through a blob)."""
@@ -132,7 +159,8 @@ class _HostSink(AcquisitionSink):
         self._host.forward("frame_stages", (packet,))
 
     def bin_applied(self, bin_value):
-        """Forward."""
+        """Forward (after a fresh status, so the GUI reads the new geometry first)."""
+        self._host.publish_status()
         self._host.forward("bin_applied", (bin_value,))
 
     def bin_failed(self, requested, message):
@@ -140,7 +168,8 @@ class _HostSink(AcquisitionSink):
         self._host.forward("bin_failed", (requested, message))
 
     def params_applied(self):
-        """Forward."""
+        """Forward (after a fresh status)."""
+        self._host.publish_status()
         self._host.forward("params_applied", ())
 
     def params_failed(self, message):
@@ -148,7 +177,8 @@ class _HostSink(AcquisitionSink):
         self._host.forward("params_failed", (message,))
 
     def target_temperature_applied(self, temp_c):
-        """Forward."""
+        """Forward (after a fresh status)."""
+        self._host.publish_status()
         self._host.forward("target_temperature_applied", (temp_c,))
 
     def target_temperature_failed(self, message):
@@ -160,7 +190,8 @@ class _HostSink(AcquisitionSink):
         self._host.forward("frame_rate", (hz,))
 
     def wavelength_range_applied(self, info):
-        """Forward."""
+        """Forward (after a fresh status)."""
+        self._host.publish_status()
         self._host.forward("wavelength_range_applied", (info,))
 
     def wavelength_range_failed(self, requested, message):
@@ -184,9 +215,16 @@ class AcquisitionHost:
         self._ring_failures = 0
         self._t0 = time.perf_counter()
         self._seq = 0
+        self._backend = None
+        self._descriptor: dict | None = None
         self._engine = None
         self._worker = None
         self._sink = None
+        self._receiver = BlobReceiver()
+        self._pending_disconnect: Message | None = None
+        self._readings: dict = {}                     # the camera readings of the last status taken with the camera open
+        self._status_lock = threading.Lock()
+        self._camera_state = "disconnected"       # disconnected / connected / failed
         self._state = "idle"
         self._stop_waiters: list = []             # (message, deadline) awaiting the worker's end
         self._shutdown: Message | None = None
@@ -298,19 +336,99 @@ class AcquisitionHost:
         if ring is not None:
             ring.close()
         self._blobs.close()
+        if not self._worker_alive():
+            self._release_camera()                # connected but never started, or stopped: close it here
         self._allocator.unlink_all()
         self.outbox.close(1.0)
 
     # ── engine ───────────────────────────────────────────────
 
+    def _ensure_camera(self) -> None:
+        """The backend exists and is open, and the engine is made on it (once; it lives as long as the camera is connected).
+
+        Raises whatever the backend raises when it cannot be built or opened; nothing is left half made then.
+        """
+        if self._backend is None:
+            backend = build_backend(self.spec.backend, self.spec.config)
+            try:
+                backend.open()
+                descriptor = describe_backend(backend, self.spec.config)
+            except BaseException:
+                try:
+                    backend.close()
+                except Exception:
+                    pass
+                self._camera_state = "failed"
+                raise
+            self._backend, self._descriptor = backend, descriptor
+            self._set_camera_profile(backend)
+            self._sink = _HostSink(self)
+            self._engine = AcquisitionEngine(backend, self.spec.config, sink=self._sink, profile=False)
+            self._camera_state = "connected"
+        elif not self._worker_alive():
+            self._backend.open()                  # idempotent; the engine closes the camera when it ends
+
+    def _set_camera_profile(self, backend) -> None:
+        """Give this process's copy of the config the open camera's profile folders (dark / smile / wavelength), as the
+        GUI process does after it opens the camera: the engine reads them from ``config.camera_profile``. A config that
+        already carries one is left as it is."""
+        config = self.spec.config
+        if config is None or getattr(config, "camera_profile", None) is not None:
+            return
+        folder, kind = getattr(config, "camera_profile_folder", None), getattr(config, "camera_backend", None)
+        if not folder or not kind:
+            return
+        identity = []
+        for name in ("model_name", "serial_number"):
+            try:
+                identity.append(getattr(backend, name)() or None)
+            except Exception:
+                identity.append(None)
+        from modules.contracts import CameraProfile
+        config.camera_profile = CameraProfile.for_camera(folder, kind, identity[0], identity[1])
+
+    def _release_camera(self) -> None:
+        """Close the camera and forget the engine (no worker may be running)."""
+        backend, self._backend, self._engine = self._backend, None, None
+        self._descriptor = None
+        self._camera_state = "disconnected"
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                logger.exception("closing the camera failed")
+
     def _start_engine(self) -> None:
-        backend = build_backend(self.spec.backend, self.spec.config)
-        self._sink = _HostSink(self)
-        self._engine = AcquisitionEngine(backend, self.spec.config, sink=self._sink, profile=False)
+        self._ensure_camera()
         self._engine._prepare_start()             # here, not on the worker: a stop that arrives first must not be wiped
         self._worker = threading.Thread(target=self._engine.run, name="acquisition-engine", daemon=True)
         self._state = "running"
         self._worker.start()
+
+    # ── status ───────────────────────────────────────────────
+
+    def status(self) -> dict:
+        """The current status record (see :mod:`modules.acquisition.camera_status`) plus the camera and engine states."""
+        backend, engine = self._backend, self._engine
+        is_open = backend is not None and bool(getattr(backend, "_is_open", True))
+        data = status_of(backend, engine, camera_open=is_open)
+        if is_open:
+            self._readings = {k: data[k] for k in CAMERA_READINGS if k in data}
+        else:                                       # a stopped engine closed the camera: what it last read still holds
+            for key, value in self._readings.items():
+                data.setdefault(key, value)
+        data.update(camera=self._camera_state, engine_state=self._state)
+        return fit(data)
+
+    def publish_status(self) -> None:
+        """Queue a fresh status for the GUI (any thread; a newer one replaces one still waiting)."""
+        with self._status_lock:
+            try:
+                data = self.status()
+            except Exception:
+                logger.exception("status failed")
+                return
+            self.emit(Message(ipc.STATUS, data), key="status")        # inside the lock: statuses leave in the order built
 
     def _worker_alive(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
@@ -327,12 +445,21 @@ class AcquisitionHost:
             ended_by_itself = self._state == "running"
             self._worker = None
             self._state = "failed" if ended_by_itself else "idle"
+            self.publish_status()
         stuck = self._state == "stopping" and time.perf_counter() - self._stop_asked > STOP_TIMEOUT_S
         if self._worker is None or stuck:
             waiters, self._stop_waiters = self._stop_waiters, []
             for message in waiters:
                 self.reply(message, ok=not stuck, state=self._state, frames=self._frames(),
                            **({"error": "the engine did not stop"} if stuck else {}))
+        if self._pending_disconnect is not None and (self._worker is None or stuck):
+            message, self._pending_disconnect = self._pending_disconnect, None
+            if stuck:
+                self.reply(message, ok=False, error="the engine did not stop", state=self._state)
+            else:
+                self._release_camera()
+                self.publish_status()
+                self.reply(message, state=self._state)
         if self._shutdown is not None and (self._worker is None or stuck):
             self.reply(self._shutdown, state=self._state)
             self.emit(Message(ipc.BYE, {"reason": "peer gone" if self._peer_gone else "shutdown", "stuck": bool(stuck)}),
@@ -375,12 +502,92 @@ class AcquisitionHost:
         if kinds is None or not isinstance(args, (list, tuple)) or len(args) != len(kinds):
             self.reply(message, ok=False, error=f"refused request {name!r}")
             return
-        converters = {"int": int, "float": float, "list": lambda v: [str(x) for x in v]}
-        converted = [converters[kind](arg) for kind, arg in zip(kinds, args)]
-        if self._engine is None or not self._worker_alive():
-            self.reply(message, ok=False, error="the engine is not running")
+        try:
+            converted = [_CONVERTERS[kind](arg) for kind, arg in zip(kinds, args)]
+        except (TypeError, ValueError) as exc:
+            self.reply(message, ok=False, error=f"bad argument for {name}: {exc}"[:300])
+            return
+        if self._engine is None:
+            self.reply(message, ok=False, error="no camera is connected")
             return
         getattr(self._engine, name)(*converted)
+        self.reply(message)
+
+    def _connect(self, message: Message) -> None:
+        """Build and open the camera; the reply carries its descriptor."""
+        if self._shutdown is not None or self._pending_disconnect is not None:
+            self.reply(message, ok=False, error="shutting down or disconnecting")
+            return
+        try:
+            self._ensure_camera()
+        except Exception as exc:
+            logger.exception("connect failed")
+            self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500], camera=self._camera_state)
+            self.publish_status()
+            return
+        self.publish_status()                     # before the reply: the GUI reads this status once the call returns
+        self.reply(message, camera=self._camera_state, descriptor=self._descriptor, state=self._state)
+
+    def _disconnect(self, message: Message) -> None:
+        """Stop the engine if it runs, then close the camera (the reply is sent when that is done)."""
+        if self._pending_disconnect is not None:
+            self.reply(message, ok=False, error="already disconnecting")
+            return
+        if self._worker_alive():
+            self._pending_disconnect = message
+            self._ask_stop()
+            return
+        self._release_camera()
+        self.publish_status()
+        self.reply(message, camera=self._camera_state, state=self._state)
+
+    def _camera_call(self, message: Message) -> None:
+        """A call from :data:`ipc.CAMERA_CALLS` on the open camera."""
+        name = message.data.get("name")
+        kinds = ipc.CAMERA_CALLS.get(name)
+        args = message.data.get("args", [])
+        if kinds is None or not isinstance(args, (list, tuple)) or len(args) != len(kinds):
+            self.reply(message, ok=False, error=f"refused camera call {name!r}")
+            return
+        if self._backend is None:
+            self.reply(message, ok=False, error="no camera is connected")
+            return
+        if name == "set_bin" and self._worker_alive():
+            self.reply(message, ok=False, error="the engine is running: use request_bin")
+            return
+        converted = [_CONVERTERS[kind](arg) for kind, arg in zip(kinds, args)]
+        if name == "clear_dark_reference":
+            self._backend.set_dark_reference(None, None)
+        else:
+            if name == "set_bin":
+                self._backend.open()
+            getattr(self._backend, name)(*converted)
+        self.publish_status()
+        self.reply(message)
+
+    def _dark_reference(self, message: Message) -> None:
+        """Apply a dark mean and hot-pixel map the GUI sent through a blob."""
+        descriptor = message.data.get("blob")
+        if self._backend is None:
+            if isinstance(descriptor, dict):          # the sender's block is released either way
+                self.emit(Message(ipc.BLOB_DONE, {"id": int(descriptor.get("id", 0))}), force=True)
+            self.reply(message, ok=False, error="no camera is connected")
+            return
+        try:
+            meta, arrays = self._receiver.take(descriptor)
+            frame = (int(self._backend.info.height), int(self._backend.info.width))
+            for name, array in arrays.items():
+                if tuple(array.shape) != frame:
+                    raise ValueError(f"the dark {name} is {array.shape[1]}x{array.shape[0]}, the camera frame is "
+                                     f"{frame[1]}x{frame[0]}")
+            self._backend.set_dark_reference(arrays.get("mean"), arrays.get("hot"))
+        except (BlobError, KeyError, TypeError, ValueError) as exc:
+            self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+            return
+        finally:
+            if isinstance(descriptor, dict):
+                self.emit(Message(ipc.BLOB_DONE, {"id": int(descriptor.get("id", 0))}), force=True)   # released either way
+        self.publish_status()
         self.reply(message)
 
     def _handle(self, message: Message) -> None:
@@ -416,6 +623,14 @@ class AcquisitionHost:
             self.reply(message, released=self._blobs.ack(int(message.data.get("id", 0))))
         elif kind == ipc.REQUEST:
             self._request(message)
+        elif kind == ipc.CONNECT:
+            self._connect(message)
+        elif kind == ipc.DISCONNECT:
+            self._disconnect(message)
+        elif kind == ipc.CAMERA:
+            self._camera_call(message)
+        elif kind == ipc.DARK_REFERENCE:
+            self._dark_reference(message)
         elif kind == ipc.DEBUG_HANG and self.spec.allow_debug:
             time.sleep(float(message.data.get("seconds", 5.0)))      # blocks the loop: no heartbeat meanwhile
             self.reply(message)
@@ -437,6 +652,8 @@ class AcquisitionHost:
                 now = time.perf_counter()
                 if now >= next_beat:
                     self._heartbeat()
+                    if self._backend is not None:
+                        self.publish_status()
                     next_beat = now + max(0.05, self.spec.heartbeat_interval_s)
                 if self.outbox.failed:                                    # the event pipe broke: the GUI is gone
                     self._peer_gone = True

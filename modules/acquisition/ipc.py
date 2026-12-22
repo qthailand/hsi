@@ -22,6 +22,11 @@ Commands (GUI -> acquisition): ``ping``, ``start``, ``stop``, ``shutdown`` (2B.1
 ``docs/phase2_architecture.md`` section 3. Two more exist only for tests and only when the host was started
 with ``allow_debug``: ``debug_hang`` (stop answering for ``seconds``, so the heartbeat stops) and
 ``debug_exit`` (die at once with ``code``).
+2B.3 adds the camera, which the acquisition process owns: ``connect`` (build the backend, open it, answer with the camera
+*descriptor*), ``disconnect`` (stop the engine, close the camera), ``camera`` (one of :data:`CAMERA_CALLS` on the open
+camera) and ``dark_reference`` (a dark mean + hot-pixel map through a blob, or ``clear``); the event ``status`` (a coalesced
+snapshot of what the GUI reads often: temperature, bin, gain, corrections ...) and ``blob_done`` (the process has taken
+a blob the GUI sent).
 Events (acquisition -> GUI): ``ready`` (handshake), ``heartbeat``, ``reply``, ``error``, ``bye``; 2B.2 adds
 ``display_ring`` (a ring to attach), ``display_attached`` (the writer saw the reader), ``display_ready`` (a newer
 frame is in the ring: only a wake-up, the frame is *pulled*), ``blob`` (a large payload to take from a block) and
@@ -60,8 +65,19 @@ DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK = ("display_ring", "di
 REQUESTS = {"request_params": ("int", "float"), "request_bin": ("int",), "request_snapshot": ("int",),
             "request_frame_stages": ("list",)}
 
-COMMANDS = (PING, START, STOP, SHUTDOWN, DISPLAY_ATTACH, BLOB_ACK, REQUEST)
-EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE, DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK)
+# 2B.3: the camera lives in the acquisition process
+CONNECT, DISCONNECT, CAMERA, DARK_REFERENCE = "connect", "disconnect", "camera", "dark_reference"
+STATUS, BLOB_DONE = "status", "blob_done"
+#: Camera calls a ``camera`` command may make (name -> argument kinds). ``set_bin`` is refused while the engine runs
+#: (use the ``request_bin`` request then: the engine applies it between frames).
+CAMERA_CALLS = {"set_bin": ("int",), "set_dark_enabled": ("bool",), "clear_dark_reference": ()}
+#: Argument kinds of a request: ``bool``, ``range`` (``None`` or ``[low, high]``) are new in 2B.3.
+REQUESTS.update({"set_geometry": ("bool", "bool"), "set_raw_inverted": ("bool",), "set_saturation_tracking": ("bool",),
+                 "request_target_temperature": ("float",), "request_wavelength_range": ("range",),
+                 "set_wavelength_range": ("range",), "reset_saturation_peak": ()})
+
+COMMANDS = (PING, START, STOP, SHUTDOWN, DISPLAY_ATTACH, BLOB_ACK, REQUEST, CONNECT, DISCONNECT, CAMERA, DARK_REFERENCE)
+EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE, DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK, STATUS, BLOB_DONE)
 
 _SCALARS = (type(None), bool, int, float, str)
 
@@ -197,7 +213,8 @@ def reply(to: Message, ok: bool = True, **data) -> Message:
     return Message(REPLY, {"ok": bool(ok), **data}, reply_to=to.id)
 
 
-__all__ = ["BLOB", "BLOB_ACK", "BYE", "COMMANDS", "DISPLAY_ATTACH", "DISPLAY_ATTACHED", "DISPLAY_READY", "DISPLAY_RING",
+__all__ = ["BLOB", "BLOB_ACK", "BLOB_DONE", "BYE", "CAMERA", "CAMERA_CALLS", "COMMANDS", "CONNECT", "DARK_REFERENCE",
+           "DISCONNECT", "STATUS", "DISPLAY_ATTACH", "DISPLAY_ATTACHED", "DISPLAY_READY", "DISPLAY_RING",
            "REQUEST", "REQUESTS", "SINK", "Channel", "ChannelClosed", "DEBUG_EXIT", "DEBUG_HANG", "ERROR", "EVENTS", "HEARTBEAT",
            "MAX_ITEMS", "MAX_MESSAGE_BYTES", "Message",
            "PING", "PROTOCOL_VERSION", "ProtocolError", "READY", "REPLY", "SHUTDOWN", "START", "STOP", "reply",

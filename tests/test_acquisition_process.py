@@ -133,12 +133,11 @@ def test_no_frame_or_large_message_ever_crossed_the_pipes(shared):
 # ── a camera that cannot start, a message the child refuses ───────────
 
 def test_a_camera_that_cannot_open_is_reported_and_the_process_survives():
-    errors = []
+    """2B.3: the camera is opened when the host connects (``start`` connects first), so a camera that cannot open is a
+    failed reply naming the cause, at once; the process survives and the state says so."""
     with AcquisitionProcess(spec(backend={"kind": "synthetic", "args": {"fail_open": True}})) as host:
-        host.add_listener(lambda m: errors.append(m) if m.type == ipc.ERROR else None)
-        assert host.start_engine().data["ok"] is True              # the camera opens on the worker, so this is a "go"
-        assert wait_for(lambda: errors, 90)
-        assert errors[0].data["fatal"] is True and "cannot open" in errors[0].data["message"]
+        answer = host.start_engine().data
+        assert answer["ok"] is False and "cannot open" in answer["error"]
         assert wait_for(lambda: host.last_heartbeat.get("state") == "failed", 5)
         assert host.alive and host.ping() < 0.5
         assert host.stop_engine().data["ok"]

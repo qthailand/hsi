@@ -32,7 +32,7 @@ import threading
 import time
 
 from . import ipc, sink_codec
-from .blob_pool import BlobError, BlobReceiver
+from .blob_pool import BlobError, BlobPoolFull, BlobReceiver, BlobSender
 from .display_ring import DisplayRingReader, GenerationMismatch, RingError, WriterGone, create_reader_state
 from .host import HostSpec, run_host
 from .ipc import Channel, ChannelClosed, Message, ProtocolError
@@ -83,7 +83,14 @@ class AcquisitionProcess:
         self._display_guard = threading.Lock()
         self._reader_allocator = SharedBlockAllocator(session=f"g{next(_SESSIONS):x}", readers=0)
         self._receiver = BlobReceiver()
+        self._outgoing = BlobSender(SharedBlockAllocator(session=f"o{next(_SESSIONS):x}", readers=1), "acq")
         self._sink_listeners: list = []
+        self._status_listeners: list = []
+        self.status: dict = {}                     # the newest ``status`` event of the acquisition process
+        self.status_count = 0
+        self._expired_at = 0.0
+        self.descriptor: dict | None = None        # the camera descriptor of the last successful connect
+        self.camera_state = "disconnected"
         self.display_notice: dict = {}             # the newest "display_ready" event
         self.display_notices = 0
         self.display_epochs: list = []             # every ring generation attached, oldest first
@@ -263,6 +270,57 @@ class AcquisitionProcess:
             reader = self._display
         return {} if reader is None else {"epoch": reader.epoch, **reader.counters()}
 
+    def add_status_listener(self, listener) -> None:
+        """``listener(status_dict)`` for every status event (reader thread)."""
+        self._status_listeners.append(listener)
+
+    def connect_camera(self, timeout: float = 30.0) -> dict:
+        """Build and open the camera in the process; returns its descriptor (see ``camera_status``).
+
+        Raises:
+            RuntimeError: the camera could not be opened (the process's message is the text).
+            HostDied: the process is gone.
+        """
+        reply = self.call(ipc.CONNECT, timeout)
+        if not reply.data.get("ok", True):
+            raise RuntimeError(str(reply.data.get("error", "the camera could not be opened")))
+        self.descriptor = dict(reply.data["descriptor"])
+        self.camera_state = str(reply.data.get("camera", "connected"))
+        return self.descriptor
+
+    def disconnect_camera(self, timeout: float = 30.0) -> None:
+        """Stop the engine and close the camera in the process (the process stays up; ``connect_camera`` again to reuse)."""
+        reply = self.call(ipc.DISCONNECT, timeout)
+        if not reply.data.get("ok", True):
+            raise RuntimeError(str(reply.data.get("error", "the camera was not disconnected")))
+        self.descriptor = None
+        self.camera_state = "disconnected"
+
+    def camera_call(self, name: str, *args, timeout: float = CALL_TIMEOUT_S) -> Message:
+        """One call from ``ipc.CAMERA_CALLS`` on the open camera; raises ``RuntimeError`` with the process's reason on refusal."""
+        reply = self.call(ipc.CAMERA, timeout, name=name, args=list(args))
+        if not reply.data.get("ok", True):
+            raise RuntimeError(str(reply.data.get("error", f"{name} refused")))
+        return reply
+
+    def set_dark_reference(self, mean, hot=None, timeout: float = CALL_TIMEOUT_S) -> None:
+        """Hand the process a dark mean (and hot-pixel map) through a blob; ``mean=None`` clears the reference."""
+        if mean is None:
+            self.camera_call("clear_dark_reference", timeout=timeout)
+            return
+        import numpy as np
+        arrays = {"mean": np.ascontiguousarray(mean)}
+        if hot is not None:
+            arrays["hot"] = np.ascontiguousarray(hot)
+        descriptor = self._outgoing.send("dark_reference", {}, arrays)
+        try:
+            reply = self.call(ipc.DARK_REFERENCE, timeout, blob=descriptor)
+        except BaseException:
+            self._outgoing.ack(descriptor["id"])
+            raise
+        if not reply.data.get("ok", True):
+            raise RuntimeError(str(reply.data.get("error", "dark reference refused")))
+
     def start_engine(self, timeout: float = 10.0) -> Message:
         """``start``: create the camera and run the engine (the reply says it is going, not that frames flow)."""
         return self.call(ipc.START, timeout)
@@ -369,6 +427,17 @@ class AcquisitionProcess:
             self.last_heartbeat = dict(message.data)
             self.heartbeats += 1
             self._beat_at = time.perf_counter()
+        elif message.type == ipc.STATUS:
+            self.status = dict(message.data)
+            self.status_count += 1
+            self.camera_state = str(message.data.get("camera", self.camera_state))
+            for listener in list(self._status_listeners):
+                try:
+                    listener(self.status)
+                except Exception:
+                    logger.exception("status listener failed")
+        elif message.type == ipc.BLOB_DONE:
+            self._outgoing.ack(int(message.data.get("id", 0)))
         elif message.type == ipc.DISPLAY_RING:
             self._on_display_ring(message.data)
         elif message.type == ipc.DISPLAY_ATTACHED:
@@ -473,6 +542,8 @@ class AcquisitionProcess:
             reader.state_block.unlink()
             reader.close()
         self._reader_allocator.unlink_all()
+        self._outgoing.close()
+        self._outgoing.allocator.unlink_all()
 
     def _pump(self) -> None:
         try:
@@ -496,6 +567,10 @@ class AcquisitionProcess:
                     if self.state == "starting":    # most likely a child that speaks another protocol version
                         self._declare_dead(f"handshake refused: {exc}", terminate=True)
                         return
+                now = time.perf_counter()
+                if now - self._expired_at > 1.0:
+                    self._expired_at = now
+                    self._outgoing.expire()
                 if self._closing and not self._process.is_alive():
                     return
                 if self.state in ("dead", "closed"):
