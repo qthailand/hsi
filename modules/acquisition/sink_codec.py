@@ -10,7 +10,9 @@ Every :class:`~modules.acquisition.engine.AcquisitionSink` callback the acquisit
 :func:`decode_blob` rebuild the callback's arguments on the GUI side, so a listener sees what a sink sees.
 
 ``frame`` (the display frame) is not here: it goes through the display ring. ``error`` keeps its own event.
-``wavelength_applied`` / ``wavelength_failed`` carry a calibration *object* and are not bridged yet (2B.3).
+``wavelength_applied`` / ``wavelength_failed`` carry a calibration *object*: 2B.4 forwards its numbers
+(``recording_wire.profile_summary``), and the GUI process answers with the object it sent. Two more blob kinds exist for
+the recording: ``json`` (a manifest or report of any size, as plain JSON) and ``raw_tap`` (the frames of a saturation tap).
 
 Data conventions:
     Plain = ``None``/``bool``/``int``/``float``/``str`` and ``list``/``tuple``/``dict`` of them; numpy scalars become
@@ -26,11 +28,11 @@ from modules.frame_exchange.snapshot import FrameSnapshot, FrameStages
 #: Callbacks that travel as one ``sink`` event, with the number of arguments each has.
 PLAIN = {"correction_status": 1, "sharpness": 1, "bin_applied": 1, "bin_failed": 2, "params_applied": 0,
          "params_failed": 1, "target_temperature_applied": 1, "target_temperature_failed": 1, "frame_rate": 1,
-         "wavelength_range_applied": 1, "wavelength_range_failed": 2}
+         "wavelength_range_applied": 1, "wavelength_range_failed": 2, "wavelength_applied": 1, "wavelength_failed": 2}
 #: Callbacks that travel as a blob.
 BLOBS = ("snapshot", "frame_stages", "saturation_ceiling")
 #: Callbacks that are never bridged by this codec.
-NOT_BRIDGED = ("frame", "error", "wavelength_applied", "wavelength_failed")
+NOT_BRIDGED = ("frame", "error")
 
 
 def to_plain(value):
@@ -115,6 +117,10 @@ def decode_sink(name: str, args: list) -> tuple:
 
 def decode_blob(kind: str, meta: dict, arrays: dict) -> tuple:
     """``(callback name, arguments)`` rebuilt from a received blob."""
+    if kind == "json":
+        return "json", (str(meta["what"]), meta["data"], {k: v for k, v in meta.items() if k not in ("what", "data")})
+    if kind == "raw_tap":
+        return "raw_tap", (int(meta["id"]), [arrays["frames"][i] for i in range(int(meta.get("frames", 0)))] if arrays else [])
     if kind == "saturation_ceiling":
         return "saturation_ceiling", (_readonly(arrays["ceiling"]),)
     if kind == "snapshot":

@@ -15,11 +15,13 @@ it into the signals a ``CameraPreviewThread`` emits, so a window connects to eit
 connected in the process (:meth:`connect_camera`; :attr:`backend` is the :class:`BackendProxy` that stands in for the
 camera in the GUI), the engine's setters are commands, its readers (``saturation_tracking``, ``wavelength_range``,
 ``binner_lambda_out``, ``correction_info()`` ...) come from the process's status, ``finished`` is emitted when the engine
-ends, and the process dying is an ``error`` plus ``finished``. What belongs to recording, dark capture and calibration
-files (``prepare_recording``, ``set_recording``, ``take_recorded_*``, ``set_scanning``, ``request_wavelength`` ...) raises
-:class:`ProcessModeUnavailable` (2B.4) - except the calls ``cleanup`` makes to release them, which are no-ops. The lookups
-the thread mode passes as callables (``set_wavelength_lookup`` ...) are accepted and have no effect in the process yet;
-``wavelength_applied`` / ``wavelength_failed`` carry calibration objects and are not emitted.
+ends, and the process dying is an ``error`` plus ``finished``.
+
+2B.4 adds what a scan needs: the recording (:mod:`modules.acquisition.recording_proxy`: ``prepare_recording``,
+``set_recording``, ``take_recorded_*``, ``live_recorded_frames`` ... over shared memory the process creates), dark capture
+mode, the saturation measurement's raw tap, wavelength calibration profiles and Smile models as data, and the readers of the
+scan (line rate, memory report, saturation cost). The lookups thread mode passes as callables (``set_wavelength_lookup``
+...) are not needed: the process reads the same calibration files itself (:mod:`modules.acquisition.process_lookups`).
 
 Threading:
     Create on the GUI thread. ``launch``/``start``/``stop``/``shutdown`` block (a process start takes seconds on a cold
@@ -40,6 +42,8 @@ from .camera_status import lambda_axis
 from .engine import MIN_FRAME_INTERVAL
 from .host import HostSpec
 from .host_process import AcquisitionProcess, HostDied
+from .recording_proxy import RecordingClient
+from .recording_wire import profile_to_dict, summary_matches
 from .thread import MAX_GUI_DUTY
 
 logger = logging.getLogger(__name__)
@@ -74,7 +78,7 @@ class AcquisitionProxy(QObject):
     frame_rate_ready = pyqtSignal(float)
     wavelength_range_applied = pyqtSignal(object)
     wavelength_range_failed = pyqtSignal(object, str)
-    wavelength_applied = pyqtSignal(object)           # (never emitted yet: calibration objects do not cross the pipe)
+    wavelength_applied = pyqtSignal(object)           # the profile object that was sent
     wavelength_failed = pyqtSignal(object, str)
     saturation_ready = pyqtSignal(object)             # (reserved, as on the thread)
     finished = pyqtSignal()                           # the engine ended (stop, fatal error, or the process died)
@@ -89,6 +93,8 @@ class AcquisitionProxy(QObject):
         self._engine_running = False
         self._stopping = False
         self._mirror: dict = {}                       # settings sent, until the process's status says them back
+        self.recording = RecordingClient(self)
+        self._profiles_sent: list = []                # wavelength profiles sent, to answer applied / failed with the object
         self._display_lock = threading.Lock()
         self._display_wake_pending = False
         self._display_resting = False
@@ -211,8 +217,11 @@ class AcquisitionProxy(QObject):
 
     def shutdown(self, timeout: float = 10.0) -> int | None:
         """End the process (ask, wait, terminate, kill) and let go of its shared memory."""
+        self.recording.stop_all_taps()
         self.stop(int(timeout * 1000))
-        return self.process.shutdown(timeout) if self.process is not None else None
+        code = self.process.shutdown(timeout) if self.process is not None else None
+        self.recording.close()
+        return code
 
     def isRunning(self) -> bool:
         """True while the engine runs."""
@@ -276,6 +285,9 @@ class AcquisitionProxy(QObject):
         try:
             self.process.request(name, *args)
         except (HostDied, RuntimeError, AttributeError) as exc:
+            if self.process is not None and self.process.state == "dead":
+                logger.debug("%s not sent: the acquisition process is gone (%s)", name, exc)   # its death was reported once
+                return
             self.error.emit(f"{name}: {exc}")
 
     # ── what the thread's readers return, from the process's status ──────
@@ -344,94 +356,176 @@ class AcquisitionProxy(QObject):
         """Scan provenance of the range."""
         return dict(self._status().get("range_metadata") or {})
 
+    # ── the recording (2B.4): see recording_proxy ──────────────
+
+    @property
+    def recorder(self):
+        """What the controller reads of the recorder after a scan (``last_trim``, ``factor_error`` ...)."""
+        return self.recording.recorder
+
     def line_rate_info(self) -> dict:
-        """The line rate of the last recording (nothing is recorded in the process yet: empty)."""
-        return {}
+        """The line rate the frames of the last recording reached."""
+        return self.recording.line_rate_info()
+
+    def memory_report(self) -> dict:
+        """The figures of the ``Scan memory`` line of the last recording."""
+        return self.recording.memory_report()
+
+    def saturation_scan_info(self) -> dict:
+        """Cost and counts of the last recording's saturation tracking."""
+        return self.recording.saturation_scan_info()
 
     def recorded_count(self) -> int:
-        """Frames recorded (none yet in process mode)."""
-        return 0
+        """Frames recorded so far."""
+        return self.recording.recorded_count()
 
-    def latest_saturation(self):
-        """Per-frame saturation mailbox (not carried yet: ``None``)."""
-        return None
+    def recording_layout(self):
+        """What a recording of the current frames needs (``None`` before the first frame)."""
+        layout = self._status().get("record_layout")
+        if not layout:
+            return None
+        return {key: (tuple(value) if isinstance(value, list) else value) for key, value in layout.items()}
 
-    latest_raw_saturation = latest_saturation
+    def frame_rate_estimate(self):
+        """``(hz, source)`` the camera reports or the process measured; ``(None, None)`` when unknown."""
+        value = self._status().get("rate_estimate")
+        return (value[0], value[1]) if value else (None, None)
 
-    def saturation_live_info(self) -> dict:
-        """Cost of the saturation tracking (not carried yet: empty)."""
-        return {}
+    def recording_stop_reason(self):
+        """Why the recording stopped itself (the storage was full), or ``None``."""
+        return self.recording.stop_reason
 
-    saturation_scan_info = saturation_live_info
+    def memory_preparation(self, plan):
+        """A ``MemoryPreparation`` that reserves ``plan`` in the acquisition process (same signals)."""
+        return self.recording.preparation(plan)
 
-    # ── what the process does not do yet (2B.4): refused, or ignored where cleanup calls it ──────
-
-    def _unavailable(self, what: str):
-        raise ProcessModeUnavailable(f"{what} is not available in process mode yet (recording and calibration files: Phase 2B.4)")
+    def held_bytes(self, kind: str | None = None) -> int:
+        """Bytes of the process's shared memory this process still maps (``record`` / ``raw``), for the capacity check."""
+        return self.recording.held.get(kind)
 
     def prepare_recording(self, storage) -> None:
-        """Releasing (``None``) is a no-op; preparing storage is refused."""
-        if storage is not None:
-            self._unavailable("recording")
+        """The storage is with the recorder in the process; ``None`` releases storage that was never armed."""
+        self.recording.prepare_recording(storage)
 
-    def set_recording(self, *args, **kwargs):
-        """Refused."""
-        self._unavailable("recording")
+    def set_recording(self, active: bool, start_ns=None, factors=None) -> None:
+        """Arm or disarm the recording (a failure is an ``error`` signal)."""
+        self.recording.set_recording(active, start_ns, factors)
 
-    take_recorded_frames = take_recorded_raw = take_recorded_saturation = take_recorded_raw_counts = live_recorded_frames = set_recording
+    def live_recorded_frames(self) -> list:
+        """The list of this scan's frames so far, extended by :meth:`recorded_count`."""
+        return self.recording.live_frames()
+
+    def take_recorded_frames(self, motion_start_ns=None, motion_end_ns=None, reference_ns=None) -> list:
+        """Disarm, trim to the motion window and hand over the kept frames (read-only views of shared memory)."""
+        return self.recording.take_frames(motion_start_ns, motion_end_ns, reference_ns)
+
+    def take_recorded_saturation(self) -> list:
+        """The saturation record of each frame :meth:`take_recorded_frames` returned."""
+        return self.recording.take_saturation()
+
+    def take_recorded_raw_counts(self) -> list:
+        """The basic detection of each frame :meth:`take_recorded_frames` returned."""
+        return self.recording.take_raw_counts()
+
+    def take_recorded_raw(self) -> list:
+        """The raw frames Keep Spectrogram kept."""
+        return self.recording.take_raw()
+
+    def start_raw_tap(self, count: int, target=None, skip: int = 0):
+        """The next ``count`` raw frames read with ``target`` ``(bin, gain, exposure_ms)``, copied by the process."""
+        return self.recording.start_tap(count, target, skip)
+
+    def stop_raw_tap(self, tap=None) -> None:
+        """Stop a raw tap (the frames it has come back)."""
+        self.recording.stop_tap(tap)
 
     def set_scanning(self, active: bool) -> None:
-        """Refused for ``True``; ``False`` is a no-op."""
-        if active:
-            self._unavailable("scanning")
+        """Tell the engine a scan is running (it refuses calibration and range changes meanwhile)."""
+        self._request("set_scanning", bool(active))
 
     def set_keep_spectrogram(self, enabled: bool) -> None:
-        """Refused for ``True``; ``False`` is a no-op."""
-        if enabled:
-            self._unavailable("keeping a spectrogram")
+        """Also record the raw frame of every recorded frame."""
+        self._request("set_keep_spectrogram", bool(enabled))
 
     def set_dark_capture_mode(self, active: bool) -> None:
-        """Refused for ``True``; ``False`` is a no-op."""
-        if active:
-            self._unavailable("dark capture")
+        """While true the frames come raw (no corrections), for a dark capture."""
+        self._request("set_dark_capture_mode", bool(active))
 
-    def request_wavelength(self, profile):
-        """Refused."""
-        self._unavailable("applying a wavelength calibration")
+    def reload_saturation_profile(self) -> None:
+        """Read the saturation level again from the next frame."""
+        self._request("reload_saturation_profile")
 
-    def record_wavelength_file(self, profile, path):
-        """Refused."""
-        self._unavailable("recording a wavelength calibration file")
+    def latest_saturation(self):
+        """Per-frame saturation mailbox (a mailbox of the process: not carried; ``None``)."""
+        return None
 
-    def request_smile_model(self, path):
-        """Refused."""
-        self._unavailable("loading a Smile model")
+    def latest_raw_saturation(self):
+        """The Clipped tile's mailbox as of the last status (about twice a second)."""
+        data = self._status().get("raw_saturation")
+        if not data:
+            return None
+        from .saturation_tracking import RawSaturationStats
+        try:
+            return RawSaturationStats(**data)
+        except TypeError:
+            return None
 
-    def request_resolution_reload(self):
-        """Refused."""
-        self._unavailable("reloading the spectral resolution")
+    def saturation_live_info(self) -> dict:
+        """Cost of the saturation tracking over the last seconds, as of the last status."""
+        return dict(self._status().get("saturation_live") or {})
+
+    # ── calibration as data (2B.4) ─────────────────────────────
+
+    def request_wavelength(self, profile) -> None:
+        """Queue a wavelength calibration (answered by ``wavelength_applied`` / ``wavelength_failed`` with ``profile`` itself).
+
+        Raises:
+            ValueError: the profile is invalid. RuntimeError: another change is pending, or the process is not reachable.
+        """
+        profile.validate()
+        self._profiles_sent = (self._profiles_sent + [profile])[-8:]     # before the call: the answer can overtake it
+        try:
+            reply = self.process.call(ipc.WAVELENGTH, 5.0, action="apply", profile=profile_to_dict(profile))
+        except (HostDied, TimeoutError, AttributeError) as exc:
+            self._drop_sent(profile)
+            raise RuntimeError(f"the acquisition process did not take the calibration: {exc}") from exc
+        if not reply.data.get("ok", True):
+            self._drop_sent(profile)
+            raise RuntimeError(str(reply.data.get("error", "the calibration was refused")))
+
+    def _drop_sent(self, profile) -> None:
+        self._profiles_sent = [p for p in self._profiles_sent if p is not profile]
+
+    def record_wavelength_file(self, profile, path) -> None:
+        """The profile in use was stored as ``path``: the cubes name that file from now on."""
+        try:
+            self.process.call(ipc.WAVELENGTH, 5.0, action="record_file", profile=profile_to_dict(profile), path=str(path))
+        except (HostDied, TimeoutError, AttributeError, RuntimeError) as exc:
+            logger.error("the stored wavelength file could not be recorded in the process: %s", exc)
+
+    def request_smile_model(self, path) -> None:
+        """Queue loading a Smile model file (the process reads it from its own path)."""
+        self._request("request_smile_model", str(path))
+
+    def request_resolution_reload(self) -> None:
+        """Read the stored FWHM again."""
+        self._request("request_resolution_reload")
 
     def set_smile_setting_check(self, check) -> None:
-        """Accepted and ignored: the check is a GUI-side callable, which cannot run in the process (2B.4)."""
-        self._ignored_callable("set_smile_setting_check")
+        """Not needed: the process checks Smile models against its own camera setting."""
 
     def set_wavelength_lookup(self, lookup) -> None:
-        """Accepted and ignored (see :meth:`set_smile_setting_check`)."""
-        self._ignored_callable("set_wavelength_lookup")
+        """Not needed: the process reads the stored wavelength calibration itself."""
 
     def set_resolution_lookup(self, lookup) -> None:
-        """Accepted and ignored (see :meth:`set_smile_setting_check`)."""
-        self._ignored_callable("set_resolution_lookup")
-
-    def _ignored_callable(self, name: str) -> None:
-        if name not in self._mirror.setdefault("ignored", set()):
-            self._mirror["ignored"].add(name)
-            logger.warning("%s ignored: a GUI callable cannot run in the acquisition process yet (2B.4)", name)
+        """Not needed: the process reads the stored FWHM itself."""
 
     # ── from the process (reader thread) ─────────────────────
 
     def _on_event(self, message) -> None:
-        if message.type in (ipc.DISPLAY_READY, ipc.DISPLAY_ATTACHED):      # (attached: a notice that came first found no reader)
+        if message.type.startswith("rec_"):
+            self.recording.on_event(message)
+        elif message.type in (ipc.DISPLAY_READY, ipc.DISPLAY_ATTACHED):      # (attached: a notice that came first found no reader)
             with self._display_lock:
                 wake = not self._display_wake_pending
                 self._display_wake_pending = True
@@ -450,6 +544,19 @@ class AcquisitionProxy(QObject):
             self.finished.emit()
 
     def _on_sink(self, name: str, args: tuple) -> None:
+        if name == "json":
+            self.recording.on_json(*args)
+            return
+        if name == "raw_tap":
+            self.recording.on_tap(*args)
+            return
+        if name in ("wavelength_applied", "wavelength_failed"):
+            profile = next((p for p in reversed(self._profiles_sent) if summary_matches(args[0], p)), None)
+            if profile is not None:
+                getattr(self, name).emit(profile, *args[1:])
+            else:
+                logger.warning("%s for a calibration this window did not send (%s)", name, args[0])
+            return
         signal = _SIGNALS.get(name)
         if signal is None:
             logger.debug("no signal for %s", name)

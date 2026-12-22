@@ -58,6 +58,9 @@ from .engine import AcquisitionEngine, AcquisitionSink
 from .ipc import Channel, ChannelClosed, Message, ProtocolError
 from .journal import PublicationLock
 from .outbox import EventOutbox
+from .process_lookups import install_lookups
+from .recording_host import RecordingHost
+from .recording_wire import profile_from_dict, profile_summary
 from .shared_blocks import BlockHandle, SharedBlockAllocator, attach_block
 
 logger = logging.getLogger(__name__)
@@ -80,6 +83,8 @@ class HostSpec:
     display_check: bool = True                  # CRC of every display frame (the reader verifies it)
     blob_max_bytes: int = 256 * 1024 * 1024
     blob_ttl_s: float = 30.0
+    store_factory: str = ""                     # "module:function" building the calibration store from the config ("" = off);
+                                                # named by the application layer, which this module may not import (R2)
 
 
 def _range(value):
@@ -90,7 +95,7 @@ def _range(value):
     return (float(low), float(high))
 
 
-_CONVERTERS = {"int": int, "float": float, "bool": bool, "range": _range, "list": lambda v: [str(x) for x in v]}
+_CONVERTERS = {"int": int, "float": float, "bool": bool, "range": _range, "list": lambda v: [str(x) for x in v], "str": str}
 
 
 def build_backend(backend: dict, config=None):
@@ -198,17 +203,28 @@ class _HostSink(AcquisitionSink):
         """Forward."""
         self._host.forward("wavelength_range_failed", (requested, message))
 
+    def wavelength_applied(self, profile):
+        """Forward the profile's numbers (the GUI keeps the object it sent), after a fresh status."""
+        self._host.publish_status()
+        self._host.forward("wavelength_applied", (profile_summary(profile),))
+
+    def wavelength_failed(self, profile, message):
+        """Forward."""
+        self._host.forward("wavelength_failed", (profile_summary(profile), message))
+
 
 class AcquisitionHost:
     """The command loop. ``serve()`` returns the process exit code."""
 
-    def __init__(self, spec: HostSpec, commands: Channel, events: Channel, display_lock: PublicationLock | None = None):
+    def __init__(self, spec: HostSpec, commands: Channel, events: Channel, display_lock: PublicationLock | None = None,
+                 recording_lock: PublicationLock | None = None):
         self.spec = spec
         self.commands = commands
         self.events = events
         self._display_lock = display_lock if display_lock is not None else PublicationLock()
         self.outbox = EventOutbox(events, on_failure=self._peer_lost)
         self._allocator = SharedBlockAllocator(session=f"a{os.getpid()}", readers=1)
+        self._recording = RecordingHost(self, recording_lock if recording_lock is not None else PublicationLock())
         self._blobs = BlobSender(self._allocator, "gui", max_bytes=spec.blob_max_bytes, ttl_s=spec.blob_ttl_s)
         self._ring: DisplayRingWriter | None = None
         self._ring_lock = threading.Lock()
@@ -329,12 +345,23 @@ class AcquisitionHost:
             return
         self.emit(Message(ipc.BLOB, {"blob": descriptor}), force=True)
 
+    def send_blob(self, kind: str, meta: dict, arrays: dict | None = None) -> bool:
+        """Send a payload of any size to the GUI as a blob (``False`` when the pool is full: the drop is reported)."""
+        try:
+            descriptor = self._blobs.send(kind, meta, arrays or {})
+        except BlobPoolFull as exc:
+            self.emit_error("blob", f"{kind} dropped: {exc}")
+            return False
+        self.emit(Message(ipc.BLOB, {"blob": descriptor}), force=True)
+        return True
+
     def _close_resources(self) -> None:
         """At the end: the ring, the blobs and the names still in the namespace; flush the outbox last."""
         with self._ring_lock:
             ring, self._ring = self._ring, None
         if ring is not None:
             ring.close()
+        self._recording.close()
         self._blobs.close()
         if not self._worker_alive():
             self._release_camera()                # connected but never started, or stopped: close it here
@@ -364,6 +391,10 @@ class AcquisitionHost:
             self._set_camera_profile(backend)
             self._sink = _HostSink(self)
             self._engine = AcquisitionEngine(backend, self.spec.config, sink=self._sink, profile=False)
+            try:
+                install_lookups(self._engine, backend, self.spec.config, self.spec.store_factory)
+            except Exception:
+                logger.exception("calibration lookups not installed")
             self._camera_state = "connected"
         elif not self._worker_alive():
             self._backend.open()                  # idempotent; the engine closes the camera when it ends
@@ -590,6 +621,25 @@ class AcquisitionHost:
         self.publish_status()
         self.reply(message)
 
+    def _wavelength(self, message: Message) -> None:
+        """``wavelength {action, profile, path}``: apply a calibration profile, or note the file it was stored as."""
+        action = message.data.get("action")
+        if self._engine is None:
+            self.reply(message, ok=False, error="no camera is connected")
+            return
+        try:
+            profile = profile_from_dict(message.data["profile"])
+            if action == "apply":
+                self._engine.request_wavelength(profile)                # validates; the result is an event
+            elif action == "record_file":
+                self._engine.record_wavelength_file(profile, str(message.data["path"]))
+            else:
+                raise ValueError(f"unknown wavelength action {action!r}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+            return
+        self.reply(message)
+
     def _handle(self, message: Message) -> None:
         kind = message.type
         if kind == ipc.PING:
@@ -631,6 +681,24 @@ class AcquisitionHost:
             self._camera_call(message)
         elif kind == ipc.DARK_REFERENCE:
             self._dark_reference(message)
+        elif kind == ipc.REC_PREPARE:
+            self._recording.prepare(message)
+        elif kind == ipc.REC_CANCEL:
+            self._recording.cancel(message)
+        elif kind == ipc.REC_ACK:
+            self._recording.ack(message)
+        elif kind == ipc.REC_RELEASE:
+            self._recording.release(message)
+        elif kind == ipc.REC_ARM:
+            self._recording.arm(message)
+        elif kind == ipc.REC_TAKE:
+            self._recording.take(message)
+        elif kind == ipc.WAVELENGTH:
+            self._wavelength(message)
+        elif kind == ipc.RAW_TAP:
+            self._recording.start_tap(message)
+        elif kind == ipc.RAW_TAP_STOP:
+            self._recording.stop_tap(message)
         elif kind == ipc.DEBUG_HANG and self.spec.allow_debug:
             time.sleep(float(message.data.get("seconds", 5.0)))      # blocks the loop: no heartbeat meanwhile
             self.reply(message)
@@ -661,6 +729,10 @@ class AcquisitionHost:
                 self._check_worker()
                 if self._done:
                     break
+                try:
+                    self._recording.poll()
+                except Exception:
+                    logger.exception("recording poll failed")
                 try:
                     if self.commands.poll(0.05):
                         message = self.commands.recv()
@@ -703,7 +775,8 @@ class _Closed:
         return False
 
 
-def run_host(commands_connection, events_connection, spec: HostSpec, display_lock: PublicationLock | None = None) -> None:
+def run_host(commands_connection, events_connection, spec: HostSpec, display_lock: PublicationLock | None = None,
+             recording_lock: PublicationLock | None = None) -> None:
     """``multiprocessing`` target: serve until shutdown, then end the process (a stuck worker cannot keep it alive)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     try:
@@ -711,7 +784,7 @@ def run_host(commands_connection, events_connection, spec: HostSpec, display_loc
     except (ValueError, OSError):
         pass
     host = AcquisitionHost(spec, Channel(commands_connection, "commands"), Channel(events_connection, "events"),
-                           display_lock)
+                           display_lock, recording_lock)
     code = 1
     try:
         code = host.serve()

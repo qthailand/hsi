@@ -1028,6 +1028,7 @@ class PreparedStorage:
         self._closed = False
         self._report: dict | None = None
         self.journal = None            # a scan_journal.RecordingJournal when the recording publishes itself
+        self.final_manifest = None     # the manifest as it was when the storage closed (after the grower's last block)
 
     @property
     def closed(self) -> bool:
@@ -1090,6 +1091,11 @@ class PreparedStorage:
             streams = [store.summary() for store in stores]
             reserved = sum(s["reserved_bytes"] for s in streams)
             lock_status = self.locks.status(reserved)          # before the blocks are unlocked
+            if self.journal is not None and grower_ended:
+                try:
+                    self.final_manifest = self.manifest()      # every block frames may have been committed into
+                except Exception:
+                    logger.exception("final manifest not built")
             journal = None
             if self.journal is not None:
                 self.journal.close()                           # aborts it when nobody sealed it

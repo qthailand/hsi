@@ -78,6 +78,7 @@ class AcquisitionProcess:
         self._shutdown_lock = threading.Lock()      # one shutdown at a time; a second caller waits for it
         self._ids = itertools.count(1)
         self._display_lock = None                  # the shared publication lock of the display ring (made at launch)
+        self.recording_lock = None                 # the shared publication lock of the scan journal (made at launch)
         self._display = None                       # DisplayRingReader of the attached ring
         self._display_pending = None               # a reader waiting for the writer's "attached"
         self._display_guard = threading.Lock()
@@ -155,7 +156,9 @@ class AcquisitionProcess:
         cmd_recv, cmd_send = self._context.Pipe(duplex=False)
         evt_recv, evt_send = self._context.Pipe(duplex=False)
         self._display_lock = PublicationLock.shared(self._context)
-        process = self._context.Process(target=run_host, args=(cmd_recv, evt_send, self.spec, self._display_lock),
+        self.recording_lock = PublicationLock.shared(self._context)    # the scan journal's: shared with the child at spawn
+        process = self._context.Process(target=run_host,
+                                        args=(cmd_recv, evt_send, self.spec, self._display_lock, self.recording_lock),
                                         name=self.spec.name, daemon=True)
         overrides = self._environment if self._environment is not None else acquisition_environment()
         try:
@@ -320,6 +323,15 @@ class AcquisitionProcess:
             raise
         if not reply.data.get("ok", True):
             raise RuntimeError(str(reply.data.get("error", "dark reference refused")))
+
+    def send_blob(self, kind: str, meta: dict, arrays: dict) -> dict:
+        """Put a payload in a shared block for the process to take (the descriptor goes in the command that uses it; the
+        process answers ``blob_done``, or :meth:`ack_blob` releases it when the command could not be sent)."""
+        return self._outgoing.send(kind, meta, arrays)
+
+    def ack_blob(self, descriptor: dict) -> None:
+        """Release a blob the process will never take."""
+        self._outgoing.ack(int(descriptor["id"]))
 
     def start_engine(self, timeout: float = 10.0) -> Message:
         """``start``: create the camera and run the engine (the reply says it is going, not that frames flow)."""

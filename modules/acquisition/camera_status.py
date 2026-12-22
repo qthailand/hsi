@@ -15,6 +15,7 @@ key out instead of ending the process.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 from . import ipc
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 #: Keys of the status dropped first (in this order) when it does not fit one message.
 CAMERA_READINGS = ("current_bin", "width", "height", "gain", "exposure_ms", "dark_enabled", "target_temperature",
                    "cooling_state", "frame_rate")        # what a stopped engine's camera still "reads" (kept by the host)
-OPTIONAL_STATUS_KEYS = ("provenance", "correction", "binning")
+OPTIONAL_STATUS_KEYS = ("raw_saturation", "saturation_live", "provenance", "correction", "binning")
 
 
 def _safe(call, default=None):
@@ -87,7 +88,12 @@ def status_of(backend, engine=None, camera_open: bool = True) -> dict:
             bin_pending=_safe(lambda: bool(engine.bin_pending)),
             params_pending=_safe(lambda: bool(engine.params_pending)),
             correction=_safe(engine.correction_info), binning=_safe(engine.binning_info),
-            provenance=_safe(engine.calibration_provenance), range_metadata=_safe(engine.wavelength_range_metadata))
+            provenance=_safe(engine.calibration_provenance), range_metadata=_safe(engine.wavelength_range_metadata),
+            record_layout=_safe(engine.recording_layout), rate_estimate=_safe(engine.frame_rate_estimate),
+            saturation_live=_safe(engine.saturation_live_info))
+        raw = _safe(engine.latest_raw_saturation)               # the Clipped tile's mailbox (a frozen dataclass of numbers)
+        if raw is not None:
+            status["raw_saturation"] = _safe(lambda: dataclasses.asdict(raw))
         lambda_out = _safe(lambda: engine.binner_lambda_out)       # a property
         if lambda_out is not None and len(lambda_out):
             status["lambda_out"] = [float(lambda_out[0]), float(lambda_out[-1]), int(len(lambda_out))]

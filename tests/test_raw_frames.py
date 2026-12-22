@@ -879,7 +879,7 @@ def test_a_scan_refused_for_memory_offers_to_cancel_a_running_save(answer, tmp_p
     del seq
     worker.start()
     log = answers(monkeypatch, question=[B.Yes if answer == "yes" else B.Cancel])
-    controller = types.SimpleNamespace(win=win)
+    controller = types.SimpleNamespace(win=win, process_mode=False)
     if answer == "yes":
         threading.Timer(0.2, slow.gate.set).start()
     offered = ScanController._offer_cancel_saves(controller, "Scan not started - need 9.0 GiB")
@@ -899,7 +899,7 @@ def test_no_offer_when_no_save_holds_the_memory(monkeypatch):
     from controllers.scan_controller import ScanController
     win = scan_window()
     log = answers(monkeypatch)
-    assert ScanController._offer_cancel_saves(types.SimpleNamespace(win=win), "x") is False and not log
+    assert ScanController._offer_cancel_saves(types.SimpleNamespace(win=win, process_mode=False), "x") is False and not log
     assert win.offer_cancel_saves("x", 10 ** 9) is False and not log
     settle(win)
 

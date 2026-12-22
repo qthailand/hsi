@@ -27,6 +27,12 @@ with ``allow_debug``: ``debug_hang`` (stop answering for ``seconds``, so the hea
 camera) and ``dark_reference`` (a dark mean + hot-pixel map through a blob, or ``clear``); the event ``status`` (a coalesced
 snapshot of what the GUI reads often: temperature, bin, gain, corrections ...) and ``blob_done`` (the process has taken
 a blob the GUI sent).
+2B.4 adds the recording: ``rec_prepare`` (reserve the frame storage in the process from a plain *storage plan*; the
+events ``rec_progress`` / ``rec_ready`` / ``rec_failed`` / ``rec_cancelled`` answer, and a ``recording_manifest`` blob says
+which journal and blocks to attach), ``rec_cancel``, ``rec_ack`` (the GUI attached the first n blocks of each stream: the
+creator may remove their names), ``rec_release`` (drop storage that was prepared and never armed), ``rec_arm`` (arm, with the
+factors as a blob), ``rec_take`` (disarm and trim: the reply says which rows are kept), ``wavelength`` (a calibration
+profile as plain data), ``raw_tap`` / ``raw_tap_stop`` (a saturation measurement's raw frames come back as a blob).
 Events (acquisition -> GUI): ``ready`` (handshake), ``heartbeat``, ``reply``, ``error``, ``bye``; 2B.2 adds
 ``display_ring`` (a ring to attach), ``display_attached`` (the writer saw the reader), ``display_ready`` (a newer
 frame is in the ring: only a wake-up, the frame is *pulled*), ``blob`` (a large payload to take from a block) and
@@ -76,8 +82,19 @@ REQUESTS.update({"set_geometry": ("bool", "bool"), "set_raw_inverted": ("bool",)
                  "request_target_temperature": ("float",), "request_wavelength_range": ("range",),
                  "set_wavelength_range": ("range",), "reset_saturation_peak": ()})
 
-COMMANDS = (PING, START, STOP, SHUTDOWN, DISPLAY_ATTACH, BLOB_ACK, REQUEST, CONNECT, DISCONNECT, CAMERA, DARK_REFERENCE)
-EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE, DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK, STATUS, BLOB_DONE)
+# 2B.4: recording, calibration and the saturation tap live behind the process boundary
+REC_PREPARE, REC_CANCEL, REC_ACK, REC_RELEASE, REC_ARM, REC_TAKE = ("rec_prepare", "rec_cancel", "rec_ack", "rec_release",
+                                                                  "rec_arm", "rec_take")
+WAVELENGTH, RAW_TAP, RAW_TAP_STOP = "wavelength", "raw_tap", "raw_tap_stop"
+REC_PROGRESS, REC_READY, REC_FAILED, REC_CANCELLED = "rec_progress", "rec_ready", "rec_failed", "rec_cancelled"
+REC_STOPPED = "rec_stopped"
+REQUESTS.update({"set_scanning": ("bool",), "set_keep_spectrogram": ("bool",), "set_dark_capture_mode": ("bool",),
+                 "request_resolution_reload": (), "request_smile_model": ("str",), "reload_saturation_profile": ()})
+
+COMMANDS = (PING, START, STOP, SHUTDOWN, DISPLAY_ATTACH, BLOB_ACK, REQUEST, CONNECT, DISCONNECT, CAMERA, DARK_REFERENCE,
+            REC_PREPARE, REC_CANCEL, REC_ACK, REC_RELEASE, REC_ARM, REC_TAKE, WAVELENGTH, RAW_TAP, RAW_TAP_STOP)
+EVENTS = (READY, HEARTBEAT, REPLY, ERROR, BYE, DISPLAY_RING, DISPLAY_ATTACHED, DISPLAY_READY, BLOB, SINK, STATUS, BLOB_DONE,
+          REC_PROGRESS, REC_READY, REC_FAILED, REC_CANCELLED, REC_STOPPED)
 
 _SCALARS = (type(None), bool, int, float, str)
 
@@ -213,7 +230,9 @@ def reply(to: Message, ok: bool = True, **data) -> Message:
     return Message(REPLY, {"ok": bool(ok), **data}, reply_to=to.id)
 
 
-__all__ = ["BLOB", "BLOB_ACK", "BLOB_DONE", "BYE", "CAMERA", "CAMERA_CALLS", "COMMANDS", "CONNECT", "DARK_REFERENCE",
+__all__ = ["RAW_TAP", "RAW_TAP_STOP", "REC_ACK", "REC_ARM", "REC_CANCEL", "REC_CANCELLED", "REC_FAILED", "REC_PREPARE",
+           "REC_PROGRESS", "REC_READY", "REC_RELEASE", "REC_STOPPED", "REC_TAKE", "WAVELENGTH",
+           "BLOB", "BLOB_ACK", "BLOB_DONE", "BYE", "CAMERA", "CAMERA_CALLS", "COMMANDS", "CONNECT", "DARK_REFERENCE",
            "DISCONNECT", "STATUS", "DISPLAY_ATTACH", "DISPLAY_ATTACHED", "DISPLAY_READY", "DISPLAY_RING",
            "REQUEST", "REQUESTS", "SINK", "Channel", "ChannelClosed", "DEBUG_EXIT", "DEBUG_HANG", "ERROR", "EVENTS", "HEARTBEAT",
            "MAX_ITEMS", "MAX_MESSAGE_BYTES", "Message",

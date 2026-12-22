@@ -476,8 +476,12 @@ class RecordingReader:
         return self
 
     @classmethod
-    def attach(cls, manifest: dict, lock, *, backend=None, registry=None, **reader_kw) -> "RecordingReader":
-        """In another process: map the journal and every frame block named by ``manifest`` (read-only)."""
+    def attach(cls, manifest: dict, lock, *, backend=None, registry=None, ledger=None, **reader_kw) -> "RecordingReader":
+        """In another process: map the journal and every frame block named by ``manifest`` (read-only).
+
+        ``ledger(kind, nbytes)`` (optional) is called for every block mapped (``kind`` is ``"journal"``, ``"record"`` or
+        ``"raw"``) and returns a function called when that mapping is really gone, so the caller can account for the
+        memory its mappings keep alive."""
         from . import frame_store as fs
         from . import shared_blocks as sbk
         registry = registry or fs.BlockRegistry()
@@ -485,12 +489,19 @@ class RecordingReader:
             raise ValueError("not a recording manifest with a journal")
         mappings = []
 
-        def attach(text):
-            block = sbk.attach_block(sbk.BlockHandle.decode(text), backend, registry)
+        def attach(text, kind=None):
+            handle = sbk.BlockHandle.decode(text)
+            gone = None if ledger is None else ledger(kind, handle.nbytes)
+            try:
+                block = sbk.attach_block(handle, backend, registry, on_unmapped=gone)
+            except BaseException:
+                if gone is not None:                # nothing was mapped: take the bytes back out of the ledger
+                    gone()
+                raise
             mappings.append(block)
             return block
 
-        journal_block = attach(manifest["journal"])
+        journal_block = attach(manifest["journal"], "journal")
         reader = jn.JournalReader(journal_block, lock, **reader_kw)
         self = cls(reader, _slot_view("record", manifest["record"]), _slot_view("raw", manifest.get("raw")),
                    mappings)
@@ -512,7 +523,7 @@ class RecordingReader:
                     view.add(array)
             elif entry is not None:
                 for text in entry["blocks"][view.attached:]:
-                    block = attach(text)
+                    block = attach(text, name)
                     view.add(block.frames(view.frames_per_block, view.slot_shape, view.dtype))
 
     # -- reading -------------------------------------------------------------------------

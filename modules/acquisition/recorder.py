@@ -141,6 +141,20 @@ def _inside(stamp, window):
     return 0
 
 
+def _runs(flags) -> list:
+    """``[[start, stop], ...]``: the runs of consecutive true values of ``flags`` (the rows a trim kept)."""
+    runs, start = [], None
+    for i, flag in enumerate(flags):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            runs.append([start, i])
+            start = None
+    if start is not None:
+        runs.append([start, len(flags)])
+    return runs
+
+
 def window_rows(stamps, window) -> list:
     """Indices of the frames :meth:`ScanRecorder.take_frames` keeps for ``window`` (all of them when any frame
     has no camera time)."""
@@ -228,6 +242,10 @@ class ScanRecorder:
         self.last_line_rate: dict = {}
         # storage and recorder figures of the last take_frames (memory_report)
         self.last_storage_report: dict = {}
+        # the rows of the recording the last take_frames kept, as [[start, stop], ...] (a process-mode GUI reads them
+        # from the journal), and the manifest of the blocks the closed storage held (None: no shared storage)
+        self.last_rows: list = []
+        self.last_manifest: dict | None = None
 
     @property
     def enabled(self) -> bool:
@@ -247,6 +265,12 @@ class ScanRecorder:
             old, self._pending_storage = self._pending_storage, storage
         if old is not None and old is not storage:
             old.close()
+
+    @property
+    def has_prepared(self) -> bool:
+        """True while storage handed over by :meth:`prepare` waits for the next arming."""
+        with self._lock:
+            return self._pending_storage is not None
 
     def release_prepared(self) -> None:
         """Close storage handed over but never armed (a scan cancelled before it recorded)."""
@@ -374,6 +398,7 @@ class ScanRecorder:
                                 'stop_reason': self.stop_reason}
             self.last_line_rate = line_rate_stats(stamps, host, ids)     # of all frames, unless trimmed
             self.last_trim = (0, 0)
+            self.last_rows = [[0, len(frames)]] if frames else []
             self.last_live_dropped, self._live_dropped = self._live_dropped, 0
             known = [s for s in stamps if s is not None]
             self.last_stamps = (known[0] if known else None, known[-1] if known else None,
@@ -393,6 +418,7 @@ class ScanRecorder:
                     self._taken_saturation = [r for r, k in zip(saturation, keep) if k == 0]
                     self._taken_raw_counts = [r for r, k in zip(raw_counts, keep) if k == 0]
                     kept = [f for f, k in zip(frames, keep) if k == 0]
+                    self.last_rows = _runs([k == 0 for k in keep])
         parity_error = None
         if storage is not None and storage.journal is not None:
             storage.journal.kept = len(frames)           # rows past this are a frame disarmed in flight: dropped
@@ -407,6 +433,7 @@ class ScanRecorder:
                 parity_error = exc
         try:
             report = storage.close() if storage is not None else {}
+            self.last_manifest = getattr(storage, 'final_manifest', None) if storage is not None else None
         finally:
             if pending is not None:
                 pending.close()

@@ -105,7 +105,10 @@ def acquisition_mode() -> str:
 
 
 def _storage_mode(controller) -> str:
-    """The ``record_storage`` setting of ``controller`` (``"dynamic"`` without a config)."""
+    """The ``record_storage`` setting of ``controller`` (``"dynamic"`` without a config). In process mode always
+    ``"preallocated"``: the frames go through shared memory, there is no dynamic recording across processes."""
+    if getattr(controller, "process_mode", False):
+        return "preallocated"
     return str(getattr(getattr(controller, "config", None), "record_storage", "dynamic") or "dynamic")
 
 
@@ -197,7 +200,8 @@ class ScanController:
             from modules.acquisition.host import HostSpec
             # (``config._process_backend``: a tests/tools hook to run on a synthetic camera instead of ``camera_backend``)
             backend_spec = getattr(self.config, "_process_backend", None) or {"kind": "config"}
-            self.preview_thread = AcquisitionProxy(HostSpec(config=self.config, backend=backend_spec))
+            self.preview_thread = AcquisitionProxy(HostSpec(config=self.config, backend=backend_spec,
+                                                           store_factory="config:calibration_store"))
             try:
                 self.backend = self.preview_thread.connect_camera()
             except BaseException:
@@ -401,8 +405,6 @@ class ScanController:
 
     def reload_spectral_resolution(self) -> None:
         """Re-read the stored FWHM (after a new one was saved); applied once no scan is running."""
-        if self._refuse_in_process_mode("Reloading the spectral resolution"):
-            return
         self.preview_thread.request_resolution_reload()
 
     def load_smile_model(self, path: str) -> None:
@@ -1295,8 +1297,6 @@ class ScanController:
 
     def open_saturation_measurement(self):
         """Open the saturation level calibration window (not while scanning or capturing a dark)."""
-        if self._refuse_in_process_mode("Saturation level measurement"):
-            return None
         if self.state != self.PREVIEW or self.preview_thread is None or self.dark_lib.is_collecting:
             self.win.set_status("Saturation level: measure while the live preview runs (no scan, no dark capture)")
             return None
@@ -1403,20 +1403,7 @@ class ScanController:
             reload()
         self._refresh_saturation_card()
 
-    def _refuse_in_process_mode(self, feature: str) -> bool:
-        """In process mode, say that ``feature`` is not available yet (recording, dark capture and the camera
-        measurements follow in Phase 2B.4) and return True."""
-        if not self.process_mode:
-            return False
-        message = f"{feature} is not available in process mode yet (HSI_ACQUISITION_MODE=thread has it)"
-        logger.warning(message)
-        self.win.set_status(message)
-        return True
-
     def start_dark_capture(self):
-        if self._refuse_in_process_mode("Dark capture"):
-            self.win.dark_panel.set_idle()
-            return
         if self.state == self.SCANNING or self._saturation_measuring:
             return
         try:
@@ -1792,8 +1779,6 @@ class ScanController:
         this prevents the first frames from being captured before the stage
         has actually begun moving.
         """
-        if self._refuse_in_process_mode("Scanning"):
-            return
         if self.dark_lib.is_collecting:
             self.win.dark_panel.set_error("Finish dark capture first")
             return
@@ -1900,8 +1885,10 @@ class ScanController:
             if rate:
                 logger.info("Frame storage: frame rate %.1f Hz %s between frames", rate, source)
         if layout is None or not rate:
-            logger.warning("Frame storage: %s yet - this scan records dynamically",
-                           "no frame processed" if layout is None else "camera frame rate unknown")
+            what = "no frame processed" if layout is None else "camera frame rate unknown"
+            if self.process_mode:           # nothing records dynamically across processes: wait for the first frames
+                return None, f"{what} yet (the acquisition process records into shared memory it prepares from them)"
+            logger.warning("Frame storage: %s yet - this scan records dynamically", what)
             return None, None
         if keep_raw is None:
             keep_raw = bool(self.win.camera_controls.keep_spectrogram())
@@ -1918,10 +1905,20 @@ class ScanController:
             record, raw, seconds, float(rate),
             margin=float(getattr(cfg, "record_margin", frame_store.DEFAULT_MARGIN)),
             block_mib=float(getattr(cfg, "record_block_mib", frame_store.DEFAULT_BLOCK_MIB)),
-            slot_policy=str(getattr(cfg, "record_slot_policy", frame_store.SLOT_STRICT)),
+            slot_policy=(frame_store.SLOT_STRICT if self.process_mode       # a late frame cannot leave shared memory
+                         else str(getattr(cfg, "record_slot_policy", frame_store.SLOT_STRICT))),
             lock_policy=str(getattr(cfg, "record_lock_policy", frame_store.LOCK_PREFERRED)),
             max_locked_bytes=None if max_locked_mib <= 0 else int(max_locked_mib * 2 ** 20))
-        estimate = frame_store.estimate_memory(plan, reclaim=reclaim)
+        if self.process_mode:
+            # the previous scan's frames are mapped from the acquisition process's blocks: those still held here
+            # (by the cube preview) come back when it lets them go, the raw ones (a viewer, a save) do not
+            held = self.preview_thread.held_bytes
+            snapshot = frame_store.REGISTRY.snapshot()
+            estimate = frame_store.estimate_memory(plan, reclaim=reclaim,
+                                                   outstanding=snapshot["mapped_bytes"] + held(),
+                                                   reclaimable=held("record") + held("journal"))
+        else:
+            estimate = frame_store.estimate_memory(plan, reclaim=reclaim)
         problem = frame_store.capacity_problem(estimate)
         logger.info("Scan memory plan: %.1f s at %.1f Hz = %d frames + %d margin, %s; %s",
                     seconds, float(rate), plan.expected_frames, plan.reserve_frames - plan.expected_frames,
@@ -1941,7 +1938,7 @@ class ScanController:
         now (dynamic recording) or when the scan was refused (state back to PREVIEW)."""
         if _storage_mode(self) != "preallocated" or self.preview_thread is None:
             return False
-        if getattr(self.session, "reference_preview_id", None) is not None:
+        if getattr(self.session, "reference_preview_id", None) is not None and not self.process_mode:
             return False        # a visual-selection scan keeps RGB columns only: recorded dynamically
         factors = getattr(self._frame_calibration, "factors", None)
         try:
@@ -1963,7 +1960,7 @@ class ScanController:
             return False
         if plan is None:
             return False
-        prep = MemoryPreparation(plan)
+        prep = self.preview_thread.memory_preparation(plan) if self.process_mode else MemoryPreparation(plan)
         prep.progress.connect(lambda done, total, p=prep: self._on_memory_progress(p, done, total))
         prep.ready.connect(lambda storage, p=prep: self._on_memory_ready(p, storage))
         prep.failed.connect(lambda message, p=prep: self._on_memory_failed(p, message))
@@ -1978,7 +1975,8 @@ class ScanController:
         (the save goes on with its own reference unless cancelled): let the user choose to
         cancel it. True when it was cancelled and the scan may be planned again."""
         offer = getattr(self.win, "offer_cancel_saves", None)        # absent on test windows
-        held = frame_store.REGISTRY.snapshot()["mapped_by_kind"].get("raw", 0)
+        held = (self.preview_thread.held_bytes("raw") if self.process_mode
+                else frame_store.REGISTRY.snapshot()["mapped_by_kind"].get("raw", 0))
         return bool(offer is not None and held > 0 and offer(problem, held))
 
     def _on_memory_progress(self, prep, done, total):

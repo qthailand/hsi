@@ -121,15 +121,16 @@ def test_the_facade_has_what_the_controller_calls(proxy):
     assert [n for n in used if not hasattr(proxy, n)] == []
 
 
-def test_what_needs_the_recorder_is_refused_with_a_clear_message(proxy):
-    for call in (lambda: proxy.prepare_recording(object()), lambda: proxy.set_scanning(True),
-                 lambda: proxy.set_dark_capture_mode(True), lambda: proxy.request_wavelength(None),
-                 lambda: proxy.set_recording(object())):
-        with pytest.raises(ProcessModeUnavailable, match="process mode"):
-            call()
+def test_the_recorder_calls_are_served_by_the_process_or_refused_clearly(proxy):
+    """2B.4: recording goes through the process. Storage prepared in this process is refused (the process records into
+    memory it prepared itself); the releases cleanup makes and the plain flags are fine."""
+    with pytest.raises(TypeError, match="prepared"):
+        proxy.prepare_recording(object())
+    proxy.set_recording(False)                        # disarming with nothing armed is a no-op
     proxy.prepare_recording(None)                     # the releases cleanup makes are no-ops
     proxy.set_scanning(False)
     proxy.set_dark_capture_mode(False)
+    assert proxy.recorded_count() == 0 and proxy.live_recorded_frames() == []
 
 
 # ── preview and settings ─────────────────────────────────────────────
@@ -368,14 +369,15 @@ def test_the_controller_runs_the_preview_on_the_process_camera(controller):
     assert psutil.Process(pid).ppid() == os.getpid()
 
 
-def test_the_controller_refuses_scanning_and_dark_capture_with_a_message(controller):
+def test_the_controller_scans_and_captures_darks_through_the_process(controller):
     c = controller
     assert pump(lambda: c.preview_frame_index >= 3, 60)
-    c.start_scan()
-    assert c.state == c.PREVIEW and "process mode" in c.win._status["state"]
+    assert pump(lambda: c.preview_thread.recording_layout() is not None, 30)
+    c.dark_lib.n_frames = 3
     c.start_dark_capture()
-    assert c.state == c.PREVIEW and not c.dark_lib.is_collecting
-    assert c.open_saturation_measurement() is None
+    assert pump(lambda: not c.dark_lib.is_collecting, 60)
+    assert c.dark_reference is not None and c.state == c.PREVIEW
+    assert c.open_saturation_measurement is not None
 
 
 def test_the_controller_changes_settings_and_reconnects(controller):
