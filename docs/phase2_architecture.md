@@ -1,6 +1,7 @@
 # Phase 2 — Cross-process storage และ Acquisition Process Isolation
 
-สถานะ: **แผนสำหรับตรวจสอบ ยังไม่ได้ implement อะไร** (2026-12-17)
+สถานะ (2026-12-23): **Phase 2A และ 2B — Development ปิดแล้ว; Orin Production Validation — Pending** (ดู §8.3). Thread Mode เป็น default, Process Mode เป็น opt-in จนกว่าจะผ่านบน Orin.
+§0–§7 ด้านล่างคือแผนที่เขียนก่อน implement (2026-12-17); สถานะและผลจริงอยู่ใน §8.
 ฐาน: commit `e461a57` (Phase 1.5 เสร็จ). ผลวิเคราะห์จาก source จริง ไม่ใช่การเดา.
 
 เป้าหมายหลัก: ย้าย Acquisition (loop, Camera SDK, GPU, Recorder) ออกจาก process ของ GUI เพื่อแก้ GIL contention.
@@ -721,6 +722,41 @@ Leak check (POA, 5 scans, raw เปิด): หลังปล่อยผล�
 | **module_audit R2 (พบระหว่าง 2B.2, ไม่ใช่ของ 2B.2)** | `modules/radiometric/auto.py:284` import `modules.acquisition.memory_guard` (มาจาก e7181f1, Phase 1) แต่ `radiometric` ไม่ได้ประกาศ `acquisition` ใน `__requires__` → `tools/module_audit.py` รายงาน R2 1 ข้อ; แก้ตอนทำความสะอาดโมดูล (ย้าย `memory_guard` หรือประกาศ requires) | audit 2026-12-21 |
 | **Recording ข้าม process: take ใหญ่ / final ack / block ใหม่ก่อน take** | ตรวจแล้วใน 2B.5 (PC): block ที่ grower เพิ่มก่อน take อ่านได้ครบ (แก้ defect Windows ด้วย keeper mapping), final ack หาย → purge ตอน scan ถัดไป/หลัง 30 s, ขอบเขต take, manifest สำรอง. ยังเหลือ: วัดเวลา `rec_take` จริงที่ 30/60 s บน Orin; `rec_take` ตอบ ≤ 100 run | 2B.4 → 2B.5 |
 | **Application Shutdown จริง (Qt access violation ตอนปิด interpreter)** | ตรวจแล้วใน 2B.3 (2026-12-21) ด้วย `tools/app_shutdown_check.py`: แอปจริง (`MainWindow` → Scan → ปิดหน้าต่าง → `sys.exit(app.exec_())`) บน PC กับ POA จริง, Py 3.10 และ 3.13, thread และ process mode × 3 รอบ = exit 0 ทั้ง 12 รอบ, ไม่มี process ค้าง, ไม่มี Qt/QThread noise, ปิดภายใน 0.1–0.25 s หลังกดปิด. Known Issue (pytest 5 ไฟล์ใน process เดียวบน Py 3.10) **ไม่เกิดในแอปจริง** (ยังเกิดใน pytest 5 ไฟล์รวม — ตรวจซ้ำ 2026-12-21: segfault ตอนจบ interpreter; ทุก test ผ่านเมื่อรันทีละไฟล์). ยังต้องตรวจซ้ำ: บน Orin (Linux, display จริง) และก่อน Production; ใช้ `--platform xcb` กับจอจริงบน PC ได้ด้วย | 2B.1 (Known Issue) → 2B.3 |
+
+### 8.3 สถานะปิด Phase 2 (อนุมัติ 2026-12-23)
+
+- **Phase 2A — Development: ปิด.** Orin Production Validation: **Pending** (แถว 2A.* ใน §8.1).
+- **Phase 2B — Development: ปิด** (2B.1–2B.5; PC Development Validation ผ่านตาม §8.1.7, commit `915ad93`). Orin Production Validation: **Pending** (แถว 2B.* ใน §8.1 และ §8.2).
+- ยอมรับผล A/B Benchmark, Data Parity, Memory Validation และ Regression ตาม §8.1.7.
+- **Thread Mode เป็น default, Process Mode เป็น opt-in** (`HSI_ACQUISITION_MODE=process`) จนกว่าจะผ่าน Orin Production Validation.
+  ระหว่างรอ Orin: ไม่เปิด phase ใหม่ ไม่ขยาย scope ไม่เพิ่ม feature.
+
+**Known Issues ที่คงไว้**
+
+1. **Ring รุ่นเก่าที่ GUI ไม่ได้ attach**: ring ที่ถูกแทนก่อน GUI attach ไม่ถูก unlink (Linux: ค้างเป็นชื่อใน `/dev/shm`; Windows: keeper ถือหน่วยความจำ ~1 MB จน host จบ) — เกิดยาก แต่สะสมได้ถ้าเฟรมแสดงผลโตซ้ำ ๆ; ยังไม่มีการตรวจอัตโนมัติ.
+2. **Final ACK purge และ lifetime ของข้อมูล**: ถ้า final ack หาย allocator ถูก purge ตอน `prepare` ถัดไปหรือหลัง 30 s; ack ที่ช้ากว่านั้นทำให้ attach ที่ช้าล้ม (ไม่พบในทางปฏิบัติ: ack ตามหลัง manifest ใน pipe เดียวกัน).
+3. **Infrastructure memory** (journal, display ring, blob pool) อยู่ใต้ safety margin ไม่ได้อยู่ใน `MemoryEstimate` (PC: journal 14–37 MB, ring 1.1 MB, blob 0) — ยืนยันบน Orin.
+4. **Qt test shutdown**: pytest หลายไฟล์ใน interpreter เดียว segfault ตอนจบ (Py 3.10) / `killTimer` warning (Py 3.13); ไม่เกิดในแอปจริง — รัน test ทีละไฟล์.
+5. **GUI lag และ RAM รวมที่เพิ่มขึ้นใน process mode** (Py 3.13: lag p99 16.2 vs 13.3 ms; RSS สองฝั่งรวมสูงกว่า thread mode).
+
+**Auto Validation (ส่วนหนึ่งของ 2B.5): `tools/phase2_validate.py`**
+
+```
+python3 tools/phase2_validate.py            # ครบทุกหัวข้อที่ทำอัตโนมัติได้
+python3 tools/phase2_validate.py --list     # รายการ check และเหตุที่จะไม่รันบนเครื่องนี้
+python3 tools/phase2_validate.py --quick    # ตรวจว่า runner และเครื่องพร้อม (ไม่นับเป็นผล production)
+python3 tools/phase2_validate.py --only 'stress.*' --only suite.journal
+```
+
+- ใช้ test และ tool เดิมทั้งหมด (ไม่มี test logic ใหม่); test แต่ละไฟล์เป็น `pytest` คนละ process; ทุก check มี timeout, ฆ่า process ที่ค้าง, ลบ `/dev/shm` `hsi_*` ที่ไม่มีใคร map, ใช้ temp folder ของตัวเอง.
+- **ไม่ขยับ stage**: tool รันด้วย stage type `free` (เขียน `config/scan.json` ชั่วคราวแล้วคืนค่า; `config/` และ `camera_profiles/` ถูกคืนหลังทุก check). `--allow-stage-motion` เท่านั้นที่เพิ่มการตรวจด้วย stage จริง.
+- ผลอยู่ใน `validation_runs/<เวลา>_<commit>/`: `summary.md`, `results.json`, `benchmark.csv`, `latency.csv`, `logs/`, `junit/`, `reports/`.
+- สถานะ: PASS / FAIL / SKIP (ไม่เกี่ยวกับเครื่องนี้) / BLOCKED (เกี่ยว แต่ขาดกล้อง, CUDA, SDK, หน่วยความจำ, disk หรือไฟล์). SKIP และ BLOCKED ไม่นับเป็น PASS. Exit code: 0 ผ่านทั้งหมด, 1 มี failure ใหม่, 3 ยังไม่ครบ, 130 ถูกหยุด.
+- แถว §8.1 ปิดได้จากการรันบน Jetson เท่านั้น; ส่วนที่ต้องทำมือ (clock step, จำนวน fd, scene ที่ saturate หนัก, 20× kill+reconnect ดู GPU memory, ฯลฯ) จะแสดงเป็น BLOCKED พร้อมเหตุผล.
+- เตรียมบน Orin: `git pull`; Python 3.10 ที่มี numpy, PyQt5, numba, h5py, psutil, pytest, cupy, harvesters; `GENICAM_GENTL64_PATH` (runner ลอง backend อื่นถ้า backend ใน `config/camera.json` เปิดไม่ได้); พื้นที่ว่างใน temp สำหรับ export ของ scan จริง (หลายสิบ GB ถ้าจะได้ scan 30/60 s เต็ม ไม่เช่นนั้น runner ย่อเวลา scan); ปิดแอปก่อนรัน; ถ้ามี Python >= 3.13 ให้รันเพิ่มด้วย `--python`.
+- **ปิดฝาเลนส์ระหว่างรัน**: recording check เก็บ dark (ลงสำเนาของ profile ไม่ใช่ของจริง) ถ้าแสงเข้า sensor แอปจะปฏิเสธ dark และ check จะ FAIL.
+- scan ที่ runner ย่อเวลาเพราะ RAM หรือ disk ยังรันและรายงานผล แต่แถว §8.1/§8.2 ที่เกี่ยวข้องเป็น BLOCKED (บอกจำนวนวินาทีที่ได้จริง).
+- บนกล้องจริง `app.camera_check.camera` ไม่เขียน cooler set-point (การเขียนจะเปิด cooler ค้างไว้) — ครอบคลุมด้วยการรัน synthetic.
 
 ## 9. คำถามที่เหลือ (เดิม — ตอบแล้วในข้อ 8)
 

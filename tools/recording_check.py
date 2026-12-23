@@ -287,7 +287,9 @@ def main(argv=None) -> int:
     ap.add_argument("--kill-at", type=int, default=None, help="kill the recorder once this many rows were read")
     ap.add_argument("--backend", default=None)
     args = ap.parse_args(argv)
-    result = run(args.frames, args.rate, not args.no_raw, args.kill_at, backend=args.backend)
+    # the deadline grows with the recording: 20000 frames at 124 Hz take 161 s on their own
+    deadline = 60.0 + (args.frames / args.rate if args.rate > 0 else args.frames / 100.0)
+    result = run(args.frames, args.rate, not args.no_raw, args.kill_at, backend=args.backend, timeout=deadline)
     print(json.dumps({k: v for k, v in result.items() if k != "errors"}, default=str, indent=1))
     for error in result["errors"][:20]:
         print("ERROR", error)

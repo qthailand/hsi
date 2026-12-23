@@ -16,7 +16,8 @@ All times are microseconds on ``time.perf_counter_ns`` (one clock for both proce
     python tools/display_latency.py --seconds 20 --rate 120 --shape 512x1024
     python tools/display_latency.py --seconds 20 --read-ms 40          # a GUI that needs 40 ms per frame
 
-Run it on the Orin with the real size of the GigE display frame. Exit status 1 when a frame was torn or stale.
+Run it on the Orin with the real size of the GigE display frame. Exit status 1 when a frame was torn or stale, or
+frames stopped before the end.
 """
 from __future__ import annotations
 
@@ -48,12 +49,12 @@ def summarize(values_ns) -> dict:
 
 
 def run(seconds: float = 10.0, rate_hz: float = 120.0, shape: tuple = (200, 300), read_ms: float = 0.0,
-        config=None) -> dict:
+        config=None, check: bool = True) -> dict:
     """One measurement; returns the report (see the module docstring)."""
     if config is None:
         from config import AppConfig
         config = AppConfig()
-    spec = HostSpec(config=config, heartbeat_interval_s=0.2,
+    spec = HostSpec(config=config, heartbeat_interval_s=0.2, display_check=check,
                     backend={"kind": "synthetic", "args": {"rate_hz": rate_hz, "rows": shape[0], "columns": shape[1]}})
     wakeups, displays, queued = [], [], []
     published_at = {}                                   # seq -> publish_ns (from the wake-up events)
@@ -68,7 +69,7 @@ def run(seconds: float = 10.0, rate_hz: float = 120.0, shape: tuple = (200, 300)
         host.add_listener(on_event)
         assert host.start_engine().data["ok"]
         end = time.perf_counter() + seconds
-        first = None
+        first = last = None
         while time.perf_counter() < end + (0 if first else 60):
             frame = host.read_display()
             if frame is None:
@@ -77,15 +78,18 @@ def run(seconds: float = 10.0, rate_hz: float = 120.0, shape: tuple = (200, 300)
             if first is None:
                 first = time.perf_counter()
                 end = first + seconds
+            last = time.perf_counter()
             displays.append(frame.read_ns - frame.publish_ns)
             if read_ms:
                 time.sleep(read_ms / 1000.0)
                 queued.append(time.perf_counter_ns() - frame.publish_ns)
+        # a process that died or stopped publishing part way is not a measurement
+        streamed = last is not None and time.perf_counter() - last < max(2.0, 4 * read_ms / 1000.0)
         heartbeat = dict(host.last_heartbeat)
         counters = host.display_counters
     ring = heartbeat.get("display", {})
     report = {"platform": platform.platform(), "python": sys.version.split()[0], "seconds": seconds, "shape": list(shape),
-              "camera_rate_hz": rate_hz, "reader_ms_per_frame": read_ms, "published": ring.get("published"),
+              "camera_rate_hz": rate_hz, "reader_ms_per_frame": read_ms, "crc": check, "published": ring.get("published"),
               "frames_read": counters.get("reads"), "torn": counters.get("torn"), "stale": counters.get("stale"),
               "writer_dropped_busy": ring.get("dropped_busy"),
               "publish_us": {k: ring.get(f"publish_us_{k}") for k in ("p50", "p99", "max")},
@@ -93,7 +97,8 @@ def run(seconds: float = 10.0, rate_hz: float = 120.0, shape: tuple = (200, 300)
               "outbox": heartbeat.get("outbox")}
     if queued:
         report["age_after_reader_us"] = summarize(queued)
-    report["ok"] = not counters.get("torn") and not counters.get("stale") and bool(displays)
+    report["streamed_to_the_end"] = streamed
+    report["ok"] = not counters.get("torn") and not counters.get("stale") and streamed
     return report
 
 
@@ -103,9 +108,10 @@ def main(argv=None) -> int:
     parser.add_argument("--rate", type=float, default=120.0, help="camera frames per second")
     parser.add_argument("--shape", default="200x300", help="ROWSxCOLUMNS of the camera frame")
     parser.add_argument("--read-ms", type=float, default=0.0, help="the GUI's work per frame")
+    parser.add_argument("--no-check", action="store_true", help="no CRC of the display frames (HostSpec.display_check)")
     args = parser.parse_args(argv)
     rows, cols = (int(v) for v in args.shape.lower().split("x"))
-    report = run(args.seconds, args.rate, (rows, cols), args.read_ms)
+    report = run(args.seconds, args.rate, (rows, cols), args.read_ms, check=not args.no_check)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

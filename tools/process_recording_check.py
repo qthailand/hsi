@@ -10,6 +10,9 @@ save that outlives a new scan -> saturation measurement tap -> wavelength / smil
 process killed during a scan (the scan is kept and marked incomplete, reconnect, a new scan works; process mode only) ->
 closing the window like the application does (no stray process).
 
+The camera's calibration profiles are used through a private copy (the dark capture of this check must not end up in the
+real profile), and the exported files are deleted at the end.
+
 Run it once per mode and compare the two reports: ``--out`` writes the facts that must agree between thread and process
 mode (shapes, dtype, line rate, metadata keys). ``--synthetic`` uses the synthetic camera (no hardware). Exit code 0 only
 when every step passed.
@@ -19,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -33,6 +37,12 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 APP = None
 RESULTS: list[dict] = []
 FACTS: dict = {}
+SCRATCH: list[str] = []            # temporary folders, removed at the end
+
+
+def scratch(prefix):
+    SCRATCH.append(tempfile.mkdtemp(prefix=prefix))
+    return SCRATCH[-1]
 
 
 def pump(predicate, timeout):
@@ -92,12 +102,17 @@ def main():
     if args.synthetic:
         from modules.acquisition.synthetic_camera import SyntheticCamera
         synthetic = {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}
-        cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")
+        cfg.camera_profile_folder = scratch("hsi_profiles_")
         if args.mode == "process":
             cfg._process_backend = {"kind": "synthetic", "args": synthetic}
         else:
             import modules.camera as cameras
             cameras.create_backend = lambda config: SyntheticCamera(**synthetic)
+    else:
+        private = scratch("hsi_profiles_")                # the check captures a dark: never into the real profile
+        if os.path.isdir(cfg.camera_profile_folder):
+            shutil.copytree(cfg.camera_profile_folder, private, dirs_exist_ok=True)
+        cfg.camera_profile_folder = private
     process = args.mode == "process"
     print(f"python {sys.version.split()[0]}; mode {args.mode}; camera: {'synthetic' if args.synthetic else cfg.camera_backend}",
           flush=True)
@@ -107,7 +122,7 @@ def main():
     win.camera_controls.keep_spectrogram_check.setChecked(True)
     c = ScanController(win, cfg, persist_settings=False)
     win.controller = c
-    out_dir = tempfile.mkdtemp(prefix="hsi_recording_check_")
+    out_dir = scratch("hsi_recording_check_")
 
     @step("preview runs and the recording layout is known")
     def preview():
@@ -126,11 +141,19 @@ def main():
         c.dark_lib.n_frames = 10
         c.start_dark_capture()
         assert pump(lambda: not c.dark_lib.is_collecting, 120), "dark capture did not end"
-        assert c.dark_reference is not None, "no dark reference"
+        leak = (getattr(c.dark_lib, "last_capture", None) or {}).get("light_leak")
+        assert c.dark_reference is not None, \
+            "no dark reference" + (": light reaches the sensor - cap the lens and run again" if leak else "")
         return f"{c.dark_reference['n_frames']} frames, mean {float(np.mean(c.dark_reference['mean'])):.1f}"
     dark()
 
+    def stage_idle():
+        # A scan's cube is ready before its stage thread has ended; Start is refused until then. A person clicks later
+        # than that, a script that did not process events since (the export) does not.
+        assert pump(lambda: c.stage is None, 60), "the last scan's stage thread did not end"
+
     def run_scan():
+        stage_idle()
         win._pending_cube = win._pending_spectrogram = None
         win._result_at_risk = False
         win.start_scan_discarding()
@@ -146,11 +169,16 @@ def main():
         expected = rate * args.seconds
         assert 0.8 * expected <= cube.shape[1] <= 1.2 * expected, f"{cube.shape[1]} lines for {expected:.0f} expected"
         assert not c._scan_incomplete, c._scan_incomplete
+        # the rate is measured on this same recording, so only the camera's own count can show a lost frame
+        missing = meta.get("frames_missing_by_id", meta.get("frames_missing"))
+        assert not missing, f"{missing} frames missing"
+        lost = "not countable" if missing is None else 0
         FACTS.update(cube_shape=[cube.shape[0], cube.shape[2]], cube_dtype=str(cube.dtype), raw_shape=list(sp.shape[1:]),
                      raw_dtype=str(sp.dtype), lines=int(cube.shape[1]), line_rate_hz=round(rate, 2),
                      metadata_keys=sorted(meta), saturation_keys=sorted(c.last_scan_saturation or {}))
         held = c.preview_thread.held_bytes() if process else None
-        return f"cube {cube.shape} {cube.dtype}, raw {tuple(sp.shape)}, {rate:.2f} Hz ({meta['line_rate_source']}), held {held}"
+        return (f"cube {cube.shape} {cube.dtype}, raw {tuple(sp.shape)}, {rate:.2f} Hz ({meta['line_rate_source']}), "
+                f"frames missing {lost}, held {held}")
     if not scan():
         return finish(args, win, c)
 
@@ -181,6 +209,8 @@ def main():
         from modules.cube_io.hdf5_worker import HDF5SaveWorker
         sp = win._pending_spectrogram
         n, first = len(sp), np.asarray(sp[0]).copy()
+        delay = min(0.03, 20.0 / n)                       # slow enough to overlap the scan, at most 20 s in all
+        limit = 120 + n * first.nbytes / 15e6             # gzip on one core: allow for 15 MB/s, whatever the frame size
 
         class Slow:
             def __init__(self, base):
@@ -190,7 +220,7 @@ def main():
                 return len(self.base)
 
             def __getitem__(self, i):
-                time.sleep(0.03)
+                time.sleep(delay)
                 return self.base[i]
 
         done = {}
@@ -201,7 +231,7 @@ def main():
         sp = None
         run_scan()                                            # the old spectrogram's save is still running
         overlapped = "ok" not in done
-        assert pump(lambda: done, 120) and "ok" in done, done
+        assert pump(lambda: done, limit) and "ok" in done, done or f"the save did not end in {limit:.0f} s"
         with h5py.File(done["ok"], "r") as f:
             data = f["spectrogram"]
             assert data.shape[0] == n and np.array_equal(data[0], first), "the saved file is not the first scan"
@@ -249,6 +279,7 @@ def main():
     if process and not args.skip_kill:
         @step("acquisition process killed mid-scan, then recovery")
         def kill():
+            stage_idle()
             win._pending_cube = win._pending_spectrogram = None
             win._result_at_risk = False
             win.free_duration_spin.setValue(10.0)
@@ -302,4 +333,9 @@ def finish(args, win, c):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        status = main()
+    finally:
+        for folder in SCRATCH:
+            shutil.rmtree(folder, ignore_errors=True)
+    sys.exit(status)

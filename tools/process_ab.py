@@ -217,8 +217,18 @@ def worker(args) -> int:
             def stat(name):
                 value = report.get(name)
                 return value if isinstance(value, dict) else {}
+            lost_by = None if lost is None else "synthetic frame values"
+            if lost is None:                                # a camera with frame ids / timestamps: the app's own count
+                for key, how in (("frames_missing_by_id", "frame id"), ("frames_missing", "camera timestamps")):
+                    if meta.get(key) is not None:
+                        lost, lost_by = int(meta[key]), how
+                        break
             scan = {
-                "raw": bool(raw), "complete": bool(ok and cube is not None and not c._scan_incomplete),
+                "raw": bool(raw), "lost_by": lost_by,
+                # a stream that stops silently ends the recording early and leaves the line rate as it was
+                "complete": bool(ok and cube is not None and not c._scan_incomplete
+                                 and float(meta.get("line_rate_hz") or 0) > 0          # no rate: one frame or none
+                                 and lines >= 0.9 * args.seconds * float(meta["line_rate_hz"])),
                 "lines": lines, "line_rate_hz": meta.get("line_rate_hz"), "line_rate_source": meta.get("line_rate_source"),
                 "camera_hz": meta.get("frame_rate") or getattr(c.backend, "frame_rate", lambda: None)(),
                 "lost_frames": lost, "wall_s": round(wall, 3), "finish_scan_s": round(finish["s"], 4),
@@ -303,6 +313,7 @@ def main(argv=None) -> int:
     ap.add_argument("--repeat", type=int, default=3, help="workers per mode (interleaved)")
     ap.add_argument("--raw", default="off", choices=("off", "on", "both"))
     ap.add_argument("--settle", type=float, default=2.0)
+    ap.add_argument("--modes", default="thread,process", help="which modes to run (comma separated)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--md", default=None)
     ap.add_argument("--python", default=sys.executable)
@@ -311,12 +322,13 @@ def main(argv=None) -> int:
     ap.add_argument("--worker-out", default=None)
     args = ap.parse_args(argv)
     args.raw_cases = {"off": [False], "on": [True], "both": [False, True]}[args.raw]
+    args.modes = tuple(m.strip() for m in args.modes.split(",") if m.strip() in ("thread", "process"))
     if args.worker:
         return worker(args)
 
     runs = []
     for i in range(args.repeat):
-        for mode in (("thread", "process") if i % 2 == 0 else ("process", "thread")):
+        for mode in (args.modes if i % 2 == 0 else args.modes[::-1]):
             out = tempfile.mktemp(suffix=".json", prefix="hsi_ab_")
             cmd = [args.python, os.path.abspath(__file__), "--worker", "--mode", mode, "--worker-out", out,
                    "--seconds", str(args.seconds), "--scans", str(args.scans), "--raw", args.raw, "--settle", str(args.settle)]

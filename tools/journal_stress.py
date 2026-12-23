@@ -493,6 +493,7 @@ def litmus(iters: int = 200000, variant: str = "locked", backend: str | None = N
     proc.join(10)
     sb.sweep_orphans(match=lambda name: f"_{session}_" in name)
     return {"variant": variant, "iters": iters, "checked": checked, "violations": violations,
+            "seen": seen, "writer_exit": proc.exitcode,
             "first_violation": first_bad, "machine": platform.machine()}
 
 
@@ -534,7 +535,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "litmus":
         report = {"environment": environment(), "litmus": litmus(args.iters, args.variant, args.backend)}
-        failed = report["litmus"]["violations"] > 0 and args.variant == "locked"
+        lit_result = report["litmus"]               # a writer that died leaves nothing to violate: that is no pass
+        failed = ((lit_result["violations"] > 0 and args.variant == "locked")
+                  or lit_result["seen"] < args.iters or lit_result["writer_exit"] != 0)
     else:
         count = int(args.rate * args.seconds) if args.seconds and args.rate else args.count
         result = run_scenario(count=count, backend=args.backend, rate_hz=args.rate, jitter=args.jitter,
@@ -542,7 +545,11 @@ def main(argv=None) -> int:
                               readers=args.readers, latency=args.cmd == "latency", seed=args.seed,
                               poll_sleep=args.poll_sleep, timeout=max(300.0, count / max(args.rate, 1) * 2))
         report = {"environment": environment(), "result": _strip(result)}
-        failed = result["errors"] > 0
+        # a writer killed from outside raises nothing anywhere: every row must have been written and read
+        complete = (result["writer_exit"] == 0 and result["writer"].get("published") == count
+                    and all(r["seen"] == count for r in result["readers"]))
+        failed = result["errors"] > 0 or not complete
+        report["result"]["complete"] = complete
     text = json.dumps(report, indent=2, default=str)
     print(text)
     if args.out:

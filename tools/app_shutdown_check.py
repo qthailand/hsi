@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -145,7 +146,9 @@ def main() -> int:
             continue
         for i in range(args.runs):
             r = run_once(mode, args, png=args.png if (args.png and i == 0 and mode == "process") else None)
-            ok = r["code"] == 0 and not r["survivors"] and not r["noise"]
+            # an application that never streamed was not shut down while working: not a clean run
+            streamed = int(next(iter(re.findall(r"CHILD frames=(\d+)", r["frames"])), 0)) >= 20
+            ok = r["code"] == 0 and not r["survivors"] and not r["noise"] and streamed
             bad += 0 if ok else 1
             print(f"{'PASS' if ok else 'FAIL'}  {mode:<8} run {i + 1}: exit={r['code']} total={r['seconds']}s {r['frames']} "
                   f"{r['quit']} spawned={r['spawned']} survivors={r['survivors']} noise={len(r['noise'])}", flush=True)

@@ -124,10 +124,13 @@ def run_core(cfg, backend, seconds):
     @step("gain / exposure change is applied")
     def params():
         rig.applied.pop("params", None)
-        p.request_params(100, 20.0)
+        lo, hi = p.backend.gain_range
+        gain = int(max(lo, min(hi, 100)))                  # the camera's own range: a GigE gain in dB ends below 100
+        p.request_params(gain, 20.0)
         assert pump(lambda: rig.applied.get("params"), 15), "params_applied not seen"
         be = p.backend
-        assert be.gain == 100 and abs(be.exposure_ms - 20.0) < 0.01, f"status says gain={be.gain} exposure={be.exposure_ms}"
+        assert abs(be.gain - gain) < 0.5 and abs(be.exposure_ms - 20.0) < 0.01, \
+            f"status says gain={be.gain} exposure={be.exposure_ms} (asked {gain}, 20)"
         assert rig.flowing(15)
         return f"gain={be.gain} exposure={be.exposure_ms} ms, frames continue"
     params()
@@ -154,6 +157,8 @@ def run_core(cfg, backend, seconds):
         be = p.backend
         if not be.cooling_supported():
             return "camera has no settable target: skipped"
+        if backend["kind"] == "config":                    # writing a set-point switches the cooler on and leaves it on
+            return "real camera: set-point not written (the synthetic run covers the request)"
         lo, hi = be.target_temperature_range()
         target = min(hi, max(lo, 25.0))
         rig.applied.pop("target", None)
@@ -236,15 +241,17 @@ def run_controller(cfg, backend, png):
         return
     c = holder["c"]
 
-    @step("controller: settings and refused features")
-    def refused():
-        c.win.camera_controls.set_values(80, 10.0)
+    @step("controller: camera settings apply")          # (recording is checked by process_recording_check.py)
+    def settings():
+        lo, hi = c.backend.gain_range
+        gain = int(max(lo, min(hi, 80)))
+        if gain == round(c.backend.gain or -1):
+            gain = int(max(lo, gain - 5))
+        c.win.camera_controls.set_values(gain, 10.0)
         c.apply_params()
-        assert pump(lambda: c.backend.gain == 80, 15)
-        c.start_scan()
-        assert c.state == c.PREVIEW and "process mode" in c.win._status["state"]
-        return f"gain 80 applied; scan refused: {c.win._status['state'][:60]!r}"
-    refused()
+        assert pump(lambda: abs(c.backend.gain - gain) < 0.5, 15), f"gain {c.backend.gain}, asked {gain}"
+        return f"gain {gain} applied"
+    settings()
 
     @step("controller: reconnect_camera()")
     def reconnect():
@@ -291,6 +298,7 @@ def main():
     args = ap.parse_args()
     APP = QApplication.instance() or QApplication([])
     cfg = load_app_config()
+    cfg.stage_type = "free"                                   # never a stage motion, whatever config/scan.json says
     cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_") if args.synthetic else cfg.camera_profile_folder
     if args.synthetic:
         backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}}
