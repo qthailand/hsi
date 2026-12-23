@@ -321,7 +321,8 @@ class DisplayRingWriter:
         cost = ({"publish_us_p50": round(recent[len(recent) // 2] / 1e3, 1),
                  "publish_us_p99": round(recent[int(len(recent) * 0.99)] / 1e3, 1),
                  "publish_us_max": round(recent[-1] / 1e3, 1)} if recent else {})
-        return {"epoch": self.epoch, "published": int(w[H_PUBLISHED]), "dropped_busy": int(w[H_DROP_BUSY]),
+        return {"epoch": self.epoch, "bytes": ring_nbytes(self.nslots, self.slot_bytes), "published": int(w[H_PUBLISHED]),
+                "dropped_busy": int(w[H_DROP_BUSY]),
                 "dropped_oversize": int(w[H_DROP_OVERSIZE]), "dropped_unsupported": int(w[H_DROP_UNSUPPORTED]),
                 "reader_attached": self.reader_attached, **cost}
 

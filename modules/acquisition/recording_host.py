@@ -44,6 +44,7 @@ from .shared_blocks import BlockHandle, SharedBlockAllocator
 logger = logging.getLogger(__name__)
 
 ANNOUNCE_INTERVAL_S = 0.25
+FINAL_ACK_GRACE_S = 30.0        # a taken scan's names are removed this long after its final manifest even if no final ack came
 CAP = 300                      # longest text in a reply (a message is 4096 bytes at most)
 
 
@@ -115,9 +116,37 @@ class RecordingHost:
         self._announced_at = 0.0
         self._tap = None                        # (id, RawTap)
         self._stop_sent = None                  # (seq, reason) of the last rec_stopped event
+        self._finals: dict = {}                 # seq -> when its final manifest was sent (the final ack removes it)
         self.stats = {"prepared": 0, "failed": 0, "cancelled": 0, "taken": 0, "manifests": 0, "taps": 0}
 
     # ── helpers ──────────────────────────────────────────────────────────────
+
+    def counters(self) -> dict:
+        """Small numbers for the heartbeat: scans whose names are still held here, and the names themselves."""
+        with self._guard:
+            allocators = list(self._active.values())
+        pending = 0
+        for allocator in allocators:
+            try:
+                pending += len(allocator.pending_unlink())
+            except Exception:                       # a counter must never break a heartbeat
+                pass
+        return {"active": len(allocators), "pending": pending, "manifests": self.stats["manifests"],
+                "taken": self.stats["taken"]}
+
+    def _purge(self, keep: int | None = None) -> None:
+        """Remove the names of scans that were taken but never got their final ack (and any other stale allocator)."""
+        with self._guard:
+            stale = [(seq, a) for seq, a in self._active.items()
+                     if seq != keep and not (self._storage is not None and seq == self._seq)
+                     and (self._prep is None or self._prep.seq != seq)]
+            for seq, _ in stale:
+                self._active.pop(seq, None)
+                self._manifests.pop(seq, None)
+                self._finals.pop(seq, None)
+        for seq, allocator in stale:
+            logger.info("recording %d: names left without a final acknowledge were removed", seq)
+            allocator.unlink_all()
 
     @property
     def engine(self):
@@ -158,6 +187,7 @@ class RecordingHost:
             return
         with _Beating(host):
             self._discard_unarmed()
+        self._purge(keep=seq)
         allocator = SharedBlockAllocator(session=f"r{os.getpid():x}s{seq}", readers=1)
         prep = _Preparation(seq, plan, allocator)
         prep.thread = threading.Thread(target=self._prepare, args=(prep,), name="recording-prepare", daemon=True)
@@ -287,6 +317,7 @@ class RecordingHost:
             with self._guard:
                 self._active.pop(seq, None)
                 self._manifests.pop(seq, None)
+                self._finals.pop(seq, None)
             allocator.unlink_all()
         self.host.reply(message)
 
@@ -338,7 +369,11 @@ class RecordingHost:
             return None if value is None else int(value)
 
         with self._guard:
-            seq = self._seq
+            seq, before = self._seq, self._storage
+        try:                                                # the manifest as it is now, should the final one be missing
+            fallback = None if before is None or before.closed else before.manifest()
+        except Exception:
+            fallback = None
         with _Beating(host):                                # closing the storage can take seconds on a big scan
             frames = engine.take_recorded_frames(opt("start_ns"), opt("end_ns"), opt("reference_ns"))
         kept_count = len(frames)
@@ -348,6 +383,9 @@ class RecordingHost:
         raw_count = len(engine.take_recorded_raw())
         recorder = engine.recorder
         manifest = recorder.last_manifest
+        if manifest is None and fallback is not None and fallback.get("journal") and recorder.last_rows:
+            manifest = fallback                              # the grower did not end cleanly: the GUI still gets every block known
+            logger.warning("recording %d: no final manifest; the last announced blocks are handed over", seq)
         report = dict(engine.memory_report())
         line_rate = dict(engine.line_rate_info() or {})
         saturation_scan = dict(engine.saturation_scan_info() or {})
@@ -355,6 +393,8 @@ class RecordingHost:
             storage, self._storage = self._storage, None
         self.stats["taken"] += 1
         if manifest is not None:
+            with self._guard:
+                self._finals[seq] = time.perf_counter()
             self._announce(seq, None, final=manifest)
         else:                                               # nothing was armed: the prepared storage is closed, drop its names
             with self._guard:
@@ -381,6 +421,18 @@ class RecordingHost:
             blocks = (len(storage.record._blocks), 0 if storage.raw is None else len(storage.raw._blocks))
             if blocks != self._announced:
                 self._announce(seq, storage)
+        if self._finals:
+            now = time.perf_counter()
+            with self._guard:
+                late = [s for s, t in self._finals.items() if now - t > FINAL_ACK_GRACE_S]
+            for old in late:
+                with self._guard:
+                    allocator = self._active.pop(old, None)
+                    self._manifests.pop(old, None)
+                    self._finals.pop(old, None)
+                if allocator is not None:
+                    logger.warning("recording %d: no final acknowledge in %.0f s; its names were removed", old, FINAL_ACK_GRACE_S)
+                    allocator.unlink_all()
         tap = self._tap
         if tap is not None and tap[1].done.is_set():
             self._send_tap(*tap)

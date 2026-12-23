@@ -289,6 +289,9 @@ class AcquisitionHost:
         ring = self._ring
         if ring is not None:
             data["display"] = ring.counters()
+        recording = getattr(self, "_recording", None)
+        if recording is not None:
+            data["recording"] = recording.counters()
         self.emit(Message(ipc.HEARTBEAT, data), key="heartbeat")
 
     # ── display ring, forwarded callbacks (worker thread) ────

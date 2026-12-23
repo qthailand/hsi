@@ -327,7 +327,7 @@ class Segment:
     own it and it goes away with the last of them (deferred close).
     """
 
-    def __init__(self, name: str, size: int, mapping, created: bool, backing: str, unlinker=None):
+    def __init__(self, name: str, size: int, mapping, created: bool, backing: str, unlinker=None, keeper=None):
         self.name = name
         self.size = int(size)
         self.created = bool(created)
@@ -336,6 +336,7 @@ class Segment:
         self.unlink_error: Exception | None = None
         self._mapping = mapping
         self._unlinker = unlinker
+        self._keeper = keeper            # Windows: a second mapping that keeps the *name* alive until unlink (see unlink)
 
     def take_mapping(self):
         mapping, self._mapping = self._mapping, None
@@ -350,6 +351,13 @@ class Segment:
         if not self.created or self.unlinked:
             return False
         self.unlinked = True
+        keeper, self._keeper = self._keeper, None
+        if keeper is not None:
+            # A Windows name lives only while some handle is open: the owner's own mapping goes with its last view (the
+            # store closes long before the reader attached), so this mapping is what keeps the block attachable until
+            # every planned reader acknowledged it. Closing it is the Windows form of "remove the name".
+            with contextlib.suppress(Exception):
+                keeper.close()
         try:
             if self._unlinker is not None:
                 self._unlinker()
@@ -461,11 +469,12 @@ class SharedMemoryBackend:
             if not IS_WINDOWS:
                 _fallocate(getattr(shm, "_fd", -1), int(size))
             mapping = _take_over(shm)
+            keeper = _take_over(_attach_only_class()(name=name)) if IS_WINDOWS else None
         except BaseException:
             with contextlib.suppress(Exception):
                 shm.unlink()
             raise
-        return Segment(name, size, mapping, True, self.backing, shm.unlink)
+        return Segment(name, size, mapping, True, self.backing, shm.unlink, keeper)
 
     def attach(self, name: str, size: int) -> Segment:
         attach_only = _attach_only_class()
@@ -520,7 +529,7 @@ class MmapBackend:
             if _win_name_exists(name):
                 raise FileExistsError(errno.EEXIST, "shared segment exists", name)
             mapping = mmap.mmap(-1, size, tagname=name)
-            return Segment(name, size, mapping, True, self.backing)      # the name goes with the handle
+            return Segment(name, size, mapping, True, self.backing, None, mmap.mmap(-1, size, tagname=name))
         _check_room(size)
         ensure_descriptors()
         path = os.path.join(SHM_DIR, name)

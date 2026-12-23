@@ -5,7 +5,8 @@ the value ``i`` (so ordering and loss can be checked), at a fixed rate paced aga
 drift). It needs no SDK and no hardware. ``fail_open`` makes ``open()`` raise, to exercise
 the error path of a camera that cannot start; ``closed_marker`` is a file written when the camera is closed;
 ``cooling`` gives it a settable target temperature; ``lose_after`` makes every read fail after that many frames
-(a camera that was unplugged); ``open_marker`` is a file written on every ``open``.
+(a camera that was unplugged); ``open_marker`` is a file written on every ``open``; ``pattern`` makes the frames a texture that repeats every 8 frames
+(``frame_at``) instead of the constant ``i``, so spatial and spectral parity can be checked exactly.
 """
 from __future__ import annotations
 
@@ -23,8 +24,9 @@ class SyntheticCamera(AbstractCameraBackend):
 
     def __init__(self, rate_hz: float = 100.0, rows: int = ROWS, columns: int = COLUMNS, fail_open: bool = False,
                  closed_marker: str | None = None, cooling: bool = False, lose_after: int | None = None,
-                 open_marker: str | None = None):
+                 open_marker: str | None = None, pattern: bool = False):
         super().__init__()
+        self.pattern = bool(pattern)
         self.cooling = bool(cooling)
         self.lose_after = lose_after
         self.open_marker = open_marker
@@ -68,7 +70,16 @@ class SyntheticCamera(AbstractCameraBackend):
         if self.lose_after is not None and self.index >= self.lose_after:
             raise RuntimeError("synthetic camera: the device was lost")
         self.index += 1
+        if self.pattern:
+            return self.frame_at(self.index)
         return np.full((self.rows, self.columns // self.bin), self.index % 60000, np.uint16)
+
+    def frame_at(self, index: int) -> np.ndarray:
+        """The frame the camera delivers as number ``index`` with ``pattern=True``: a fixed spatial/spectral texture plus a
+        step that repeats every 8 frames (so two runs that started at different frames can be aligned exactly)."""
+        rows, columns = self.rows, self.columns // self.bin
+        base = (np.arange(rows, dtype=np.uint32)[:, None] * 13 + np.arange(columns, dtype=np.uint32)[None, :] * 5) % 3000
+        return (base + (int(index) % 8) * 100).astype(np.uint16)
 
     def set_params(self, gain, exposure_ms):
         """Remember the exposure (gain has no effect)."""

@@ -90,7 +90,10 @@ def status_of(backend, engine=None, camera_open: bool = True) -> dict:
             correction=_safe(engine.correction_info), binning=_safe(engine.binning_info),
             provenance=_safe(engine.calibration_provenance), range_metadata=_safe(engine.wavelength_range_metadata),
             record_layout=_safe(engine.recording_layout), rate_estimate=_safe(engine.frame_rate_estimate),
-            saturation_live=_safe(engine.saturation_live_info))
+            saturation_live=_safe(engine.saturation_live_info),
+            # the wavelength calibration in use (bin 1): the engine changes ``config.m`` / ``config.c`` (a stored profile, an
+            # applied one); the GUI's copy of the config must follow, as it does when both share the object (thread mode)
+            wavelength_base=_safe(lambda: [float(engine.config.m), float(engine.config.c)]))
         raw = _safe(engine.latest_raw_saturation)               # the Clipped tile's mailbox (a frozen dataclass of numbers)
         if raw is not None:
             status["raw_saturation"] = _safe(lambda: dataclasses.asdict(raw))

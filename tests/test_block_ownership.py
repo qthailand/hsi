@@ -611,3 +611,29 @@ def test_an_assembler_recovers_from_a_bad_handle_and_a_flush_survives_a_failing_
         reader.flush()
     state["fail"] = False
     assert reader.flush() == ["hsi_1_1_s_1", "hsi_1_1_s_2"], "the release reports were lost with the transport"
+
+
+# ── a name must outlive the owner's last mapping until it is acknowledged (Windows: the keeper mapping) ──
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_block_stays_attachable_after_the_store_closed_until_it_is_acknowledged(backend):
+    """The recording's storage is closed at the take, before the reader attached the blocks the grower added last. On
+    Linux the name persists; on Windows a name dies with its last handle, so the segment keeps one until the acknowledge."""
+    be = sb.create_backend(backend)
+    registry = fs.BlockRegistry()
+    allocator = sbk.SharedBlockAllocator(registry=registry, backend=be, session="keeper", readers=1)
+    block = allocator.allocate(1 << 16)
+    handle = block.handle
+    block.array_view = None
+    block.release()                                        # the owner lets go (storage closed)
+    del block
+    gc.collect()
+    reader = sbk.attach_block(handle, be, fs.BlockRegistry())          # still attachable
+    assert reader.nbytes >= 1 << 16
+    allocator.acknowledge([handle], "gui")                 # the name goes now
+    reader.release()
+    del reader
+    gc.collect()
+    with pytest.raises(Exception):
+        sbk.attach_block(handle, be, fs.BlockRegistry())
+    allocator.unlink_all()

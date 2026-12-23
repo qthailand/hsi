@@ -169,7 +169,7 @@ class BlobSender:
 
     def counters(self) -> dict:
         return {"sent": self.sent, "acknowledged": self.acknowledged, "refused": self.refused,
-                "expired": self.expired, "outstanding": self.outstanding}
+                "expired": self.expired, "outstanding": self.outstanding, "outstanding_bytes": self.outstanding_bytes}
 
 
 class BlobReceiver:

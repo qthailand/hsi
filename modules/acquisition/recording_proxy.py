@@ -469,7 +469,10 @@ class RecordingClient:
             readable = scan.reader.readable
             live = scan.live
             for row in range(len(live), readable):
-                frame = scan.view(row)
+                try:
+                    frame = scan.view(row)
+                except IndexError:                      # its block is published but not announced yet (<= 0.25 s): next poll
+                    break
                 if frame is None:                       # not in a shared slot: cannot happen with the strict policy
                     break
                 live.append(frame)

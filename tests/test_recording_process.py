@@ -167,17 +167,21 @@ def proxy():
     p.shutdown()
 
 
-def record(proxy, seconds=2.0, raw=False):
+def record(proxy, seconds=2.0, raw=False, block=260, reserve=None, low_water=40, arm=True, factors=None):
     layout = proxy.recording_layout()
     rate = proxy.frame_rate_estimate()[0]
-    record = fs.StreamLayout(tuple(layout["binned_shape"]), "<u2", tuple(layout["rows"]))
+    record = fs.StreamLayout(tuple(layout["binned_shape"]), "<f4" if factors is not None else "<u2", tuple(layout["rows"]))
     plan = fs.RecordingPlan(record=record, raw=fs.StreamLayout(tuple(layout["raw_shape"]), layout["raw_dtype"], None)
                             if raw else None, frame_rate_hz=rate, seconds=seconds, expected_frames=int(rate * seconds),
-                            reserve_frames=int(rate * seconds * 1.3), record_frames_per_block=260,
-                            raw_frames_per_block=100, low_water_frames=40, slot_policy=fs.SLOT_STRICT,
+                            reserve_frames=int(rate * seconds * 1.3) if reserve is None else reserve, record_frames_per_block=block,
+                            raw_frames_per_block=min(block, 100), low_water_frames=low_water, slot_policy=fs.SLOT_STRICT,
                             lock_policy="off", max_locked_bytes=0, budget_bytes=4 * 10 ** 9)
     proxy.set_keep_spectrogram(raw)
-    prep = proxy.memory_preparation(plan)
+    if hasattr(proxy, "memory_preparation"):                # the process facade
+        prep = proxy.memory_preparation(plan)
+    else:                                                   # a thread-mode preview thread: the controller's own path
+        from modules.acquisition.thread import MemoryPreparation
+        prep = MemoryPreparation(plan)
     got = {}
     prep.ready.connect(lambda storage: got.__setitem__("ready", storage))
     prep.failed.connect(lambda msg: got.__setitem__("failed", msg))
@@ -185,12 +189,14 @@ def record(proxy, seconds=2.0, raw=False):
     assert pump(lambda: got, 60) and "ready" in got, got
     proxy.prepare_recording(got["ready"])
     proxy.set_scanning(True)
-    proxy.set_recording(True)
+    if arm:
+        proxy.set_recording(True, factors=factors)
     live = proxy.live_recorded_frames()                   # the list the cube preview reads while it grows
     time.sleep(seconds)
     APP.processEvents()
     proxy.recorded_count()                                # extends it
-    proxy.set_recording(False)
+    if arm:
+        proxy.set_recording(False)
     frames = proxy.take_recorded_frames()
     saturation = proxy.take_recorded_saturation()
     counts = proxy.take_recorded_raw_counts()
@@ -231,9 +237,78 @@ def test_keep_spectrogram_records_the_raw_frames_too(proxy):
     proxy.set_keep_spectrogram(False)
 
 
+def heartbeat(proxy):
+    return dict(proxy.process.last_heartbeat.get("recording") or {})
+
+
+def settled(proxy, timeout=10):
+    """The process holds no allocator and no name for a scan that is over."""
+    return pump(lambda: heartbeat(proxy).get("active") == 0 and heartbeat(proxy).get("pending") == 0, timeout)
+
+
+@pytest.mark.parametrize("seconds", [1.55, 1.7, 1.83])
+def test_blocks_added_just_before_the_take_are_all_readable(proxy, seconds):
+    """20-frame blocks and a small reserve: the grower adds a block every ~0.15 s, so a take lands right after one.
+    Every frame published must be readable, in order, and no name or mapping may be left behind."""
+    storage, live, frames, saturation, counts, raw = record(proxy, seconds, raw=True, block=20, reserve=40, low_water=10)
+    assert len(frames) >= int(100 * seconds) - 25, len(frames)
+    values = [int(f[0, 0]) for f in frames]
+    assert all(b - a == 1 for a, b in zip(values, values[1:]))
+    rawv = [int(f[0, 0]) for f in raw]
+    assert len(raw) == len(frames) and all(b - a == 1 for a, b in zip(rawv, rawv[1:]))
+    assert proxy.memory_report()["storage"] == "preallocated" and proxy.recorder.stop_reason is None
+    del storage, live, frames, saturation, counts, raw
+    import gc
+    gc.collect()
+    assert pump(lambda: proxy.held_bytes() == 0, 10), (proxy.held_bytes(), proxy.recording.held._bytes)
+    assert settled(proxy), heartbeat(proxy)
+    proxy.set_keep_spectrogram(False)
+
+
+def test_take_boundaries_leave_nothing_behind(proxy):
+    # prepared but never armed, then taken
+    storage, live, frames, *_ = record(proxy, 0.3, arm=False)
+    assert frames == []
+    del storage, live, frames
+    # armed and disarmed at once, then taken
+    storage, live, frames, saturation, counts, raw = record(proxy, 0.0)
+    assert len(frames) <= 3
+    del storage, live, frames, saturation, counts, raw
+    # a second take of the same scan, and a take with nothing prepared at all
+    assert proxy.take_recorded_frames() == [] and proxy.take_recorded_raw() == []
+    import gc
+    gc.collect()
+    assert pump(lambda: proxy.held_bytes() == 0, 10)
+    assert settled(proxy), heartbeat(proxy)
+    # a scan prepared and released
+    layout = proxy.recording_layout()
+    storage, live, frames, *_ = record(proxy, 0.2, arm=False)
+    storage.close()
+    del storage, live, frames
+    gc.collect()
+    assert settled(proxy) and pump(lambda: proxy.held_bytes() == 0, 10)
+    assert not proxy.got.get("errors")
+
+
+def test_a_lost_final_acknowledge_is_cleaned_up_by_the_next_scan(proxy):
+    client = proxy.recording
+    original = client._ack
+    client._ack = lambda scan, final=False: None if final else original(scan, final)
+    try:
+        record(proxy, 0.6)
+        assert pump(lambda: heartbeat(proxy).get("active") == 1, 5), heartbeat(proxy)   # the child still holds that scan
+    finally:
+        client._ack = original
+    record(proxy, 0.6)                                    # the next preparation removes what the lost ack left
+    import gc
+    gc.collect()
+    assert settled(proxy), heartbeat(proxy)
+    assert pump(lambda: proxy.held_bytes() == 0, 10)
+
+
 # ── ScanController: thread and process modes side by side ────────────
 
-def make_controller(monkeypatch, mode, seconds=2.5, raw=False):
+def make_controller(monkeypatch, mode, seconds=2.5, raw=False, camera_args=None):
     monkeypatch.setenv("HSI_ACQUISITION_MODE", mode)
     for name in ("critical", "warning", "information", "question"):
         monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, **k: QMessageBox.Yes))
@@ -244,11 +319,12 @@ def make_controller(monkeypatch, mode, seconds=2.5, raw=False):
     cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")      # never the user's profile folders
     cfg.stage_type = "free"                                                   # no stage: records for a few seconds
     cfg.record_storage = "preallocated"
+    args = dict(ARGS, **(camera_args or {}))
     if mode == "process":
-        cfg._process_backend = {"kind": "synthetic", "args": dict(ARGS)}
+        cfg._process_backend = {"kind": "synthetic", "args": args}
     else:
         import modules.camera as cameras
-        monkeypatch.setattr(cameras, "create_backend", lambda config: SyntheticCamera(**ARGS))
+        monkeypatch.setattr(cameras, "create_backend", lambda config: SyntheticCamera(**args))
     win = ScanWindow(cfg)
     win.free_duration_spin.setValue(seconds)
     win.camera_controls.keep_spectrogram_check.setChecked(raw)
@@ -468,5 +544,99 @@ def test_the_scan_is_kept_when_the_process_dies_and_a_new_scan_works_after_recon
         win._result_at_risk = False
         scan(c, win)
         assert win._pending_cube.shape[1] > 150 and not c._scan_incomplete
+    finally:
+        close_window(win)
+
+
+# ── repeated scans, a busy GUI, a death while the memory is being prepared (Phase 2B.5) ──
+
+def _clean(c):
+    """What a finished scan must leave behind: nothing held by the GUI, no name or allocator in the process."""
+    from modules.acquisition import frame_store
+    beat = c.preview_thread.process.last_heartbeat
+    rec, blobs = beat.get("recording") or {}, beat.get("blobs") or {}
+    snapshot = frame_store.REGISTRY.snapshot()
+    # (the display ring and its reader state stay mapped: a few MiB; nothing of the scan's record / raw / journal)
+    return (c.preview_thread.held_bytes() == 0 and rec.get("active") == 0 and rec.get("pending") == 0
+            and blobs.get("outstanding") == 0 and snapshot["attached_bytes"] < 8 << 20 and snapshot["remote_held_bytes"] == 0)
+
+
+def test_repeated_scans_leave_no_memory_behind(monkeypatch):
+    import gc
+    c, win = make_controller(monkeypatch, "process", seconds=1.5, raw=True)
+    try:
+        pid = c.preview_thread.process.pid
+        for k in range(4):
+            win._pending_cube = win._pending_spectrogram = None
+            win._result_at_risk = False
+            scan(c, win)
+            assert win._pending_cube.shape[1] > 100 and not c._scan_incomplete, k
+            sp = win._pending_spectrogram
+            assert sp is not None and len(sp) == win._pending_cube.shape[1]
+            sp = None
+            win._pending_cube = win._pending_spectrogram = None
+            c._recorded_frames = None
+            c.session.images, c.session.spectrograms = [], []       # (the next scan does it: the last scan stays shown until then)
+            c._show_in_cube_preview([])
+            c._release_heap("test")
+            gc.collect()
+            assert pump(lambda: _clean(c), 15), (k, c.preview_thread.held_bytes(), c.preview_thread.process.last_heartbeat)
+        assert c.preview_thread.process.pid == pid and c.preview_thread.process.alive
+        beat = c.preview_thread.process.last_heartbeat
+        assert beat["recording"]["taken"] >= 4 and beat["display"]["published"] > 100
+    finally:
+        close_window(win)
+
+
+def test_a_scan_keeps_every_line_while_the_gui_is_busy(monkeypatch):
+    """The GUI blocks its event loop for 150 ms at a time (a long paint, a save dialog): the acquisition process goes on,
+    nothing is lost, and the display only skips frames."""
+    from PyQt5.QtCore import QTimer
+    c, win = make_controller(monkeypatch, "process", seconds=3.0)
+    busy = QTimer()
+    busy.setInterval(250)
+    busy.timeout.connect(lambda: time.sleep(0.15))
+    try:
+        busy.start()
+        scan(c, win)
+        busy.stop()
+        cube = win._pending_cube
+        assert cube.shape[1] > 270 and not c._scan_incomplete, cube.shape
+        assert c._raw_metadata["line_rate_hz"] == pytest.approx(100.0, rel=0.05)
+        beat = c.preview_thread.process.last_heartbeat
+        assert beat["display"]["dropped_busy"] >= 0 and beat["outbox"]["dropped"] == 0
+    finally:
+        busy.stop()
+        close_window(win)
+
+
+def test_the_process_dies_while_the_memory_is_being_prepared(monkeypatch):
+    """A death in the preparation (child holds the allocator, GUI waits for the manifest): the GUI recovers, the names
+    the dead process left are gone with it, and the next scan works after reconnecting."""
+    c, win = make_controller(monkeypatch, "process", seconds=2.0, raw=True)
+    try:
+        client = c.preview_thread.recording
+        original = client.prepare_recording
+        killed = {}
+
+        def die(storage):
+            if storage is not None and not killed:
+                killed["pid"] = c.preview_thread.process.pid
+                c.preview_thread.process.kill()
+            return original(storage)
+        client.prepare_recording = die
+        win.start_scan_discarding()
+        pump(lambda: killed, 60)
+        assert killed, "the preparation never reached the GUI"
+        assert pump(lambda: c.state in (c.ERROR, c.PREVIEW), 60)
+        client.prepare_recording = original
+        assert not c.preview_thread.process.alive
+        c.reconnect_camera()
+        assert pump(lambda: c.preview_thread.recording_layout() is not None, 90)
+        pump(lambda: False, 1.0)
+        win._pending_cube = win._pending_spectrogram = None
+        win._result_at_risk = False
+        scan(c, win)
+        assert win._pending_cube.shape[1] > 100 and not c._scan_incomplete
     finally:
         close_window(win)

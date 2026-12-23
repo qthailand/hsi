@@ -538,7 +538,15 @@ class AcquisitionProxy(QObject):
                 self.finished.emit()                 # the process was the thread: its end is the thread's end
 
     def _on_status(self, status: dict) -> None:
-        """The engine ended by itself (a fatal camera error): that is the thread's ``finished``."""
+        """Mirror the calibration the engine changed into the GUI's config; the engine ended by itself (a fatal camera
+        error): that is the thread's ``finished``."""
+        base = status.get("wavelength_base")
+        config = self.spec.config
+        if base and config is not None and len(base) == 2:
+            try:
+                config.m, config.c = float(base[0]), float(base[1])
+            except (TypeError, ValueError, AttributeError):
+                logger.debug("wavelength_base not applied", exc_info=True)
         if self._engine_running and not self._stopping and status.get("engine_state") in ("failed", "idle"):
             self._engine_running = False
             self.finished.emit()
