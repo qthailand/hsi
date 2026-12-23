@@ -746,11 +746,21 @@ python3 tools/phase2_validate.py            # ครบทุกหัวข้�
 python3 tools/phase2_validate.py --list     # รายการ check และเหตุที่จะไม่รันบนเครื่องนี้
 python3 tools/phase2_validate.py --quick    # ตรวจว่า runner และเครื่องพร้อม (ไม่นับเป็นผล production)
 python3 tools/phase2_validate.py --only 'stress.*' --only suite.journal
+python3 tools/phase2_validate.py --record validation_runs/<run>                  # รายการที่ต้องทำมือ
+python3 tools/phase2_validate.py --record validation_runs/<run> --item M3 --result PASS --note "..." --by "..."
 ```
+
+runner เป็น **permanent validation tool** ของโครงการ (ใช้ต่อหลังปิด Phase 2; test ของตัว runner อยู่ใน `tests/test_phase2_validate.py`).
 
 - ใช้ test และ tool เดิมทั้งหมด (ไม่มี test logic ใหม่); test แต่ละไฟล์เป็น `pytest` คนละ process; ทุก check มี timeout, ฆ่า process ที่ค้าง, ลบ `/dev/shm` `hsi_*` ที่ไม่มีใคร map, ใช้ temp folder ของตัวเอง.
 - **ไม่ขยับ stage**: tool รันด้วย stage type `free` (เขียน `config/scan.json` ชั่วคราวแล้วคืนค่า; `config/` และ `camera_profiles/` ถูกคืนหลังทุก check). `--allow-stage-motion` เท่านั้นที่เพิ่มการตรวจด้วย stage จริง.
 - ผลอยู่ใน `validation_runs/<เวลา>_<commit>/`: `summary.md`, `results.json`, `benchmark.csv`, `latency.csv`, `logs/`, `junit/`, `reports/`.
+- **Profile เลือกเอง**: บน Jetson = `production`, เครื่องอื่น = `development` (check และเวลาเท่ากัน ต่างที่ production เท่านั้นปิดแถว §8.1 ได้), `--quick` = `quick`.
+- **Absolute throughput** (`throughput.process`, `throughput.thread`): ทุก scan ของกล้องจริง (A/B และ recording check) ต้องได้ line rate ≥ 98% ของ frame rate ที่กล้องรายงานตาม configuration (`AcquisitionFrameRate`, ไม่เกิน 1000/exposure_ms). BLOCKED ถ้ากล้องไม่รายงาน (POA บน PC), รายงานต่ำกว่าที่วิ่งจริง หรือ scan หลักขาด. ค่าที่ fxo992 รายงานยังไม่ได้เทียบกับกล้องจริง — ตรวจตัวเลข `configured_hz` ใน `results.json` ในการรันแรกบน Orin.
+- **Source**: ทุกการรันบันทึก `source/files.sha256` (hash ของไฟล์ `.py`; `source_hash` อยู่ใน summary) และถ้า working tree ถูกแก้ บันทึก `source/working_tree.patch` + `untracked.sha256` ก่อนเริ่ม check.
+- **Manual result**: `--record` เพิ่มผลเข้า run เดิมและเขียน `summary.md` / `results.json` ใหม่โดยไม่รันอะไร. ผลมือเติมได้เฉพาะส่วนที่ทำมือ — แถวที่ผลอัตโนมัติไม่ PASS ยังไม่ PASS, และแถว §8.1 จากเครื่องที่ไม่ใช่ Jetson ปิดไม่ได้. บันทึก FAIL ทำให้ verdict เป็น FAIL.
+- **Known failure**: ถือว่า known เมื่อเป็น test เดิม, ล้มในตัว test เอง (ไม่ใช่ setup/collection) และ exception message ตรงกัน; failure หรือ error อื่นในไฟล์เดียวกันทำให้เป็น failure ใหม่ (`NEW: ...` ใน note).
+- **Ctrl-C / SIGTERM / SIGHUP**: ฆ่า process ของ check, คืน configuration, เขียนรายงาน INTERRUPTED (exit 130). ถ้า runner ถูก `kill -9` การรันครั้งถัดไปคืนไฟล์ที่ runner เขียนเอง และรายงานไฟล์อื่นที่ต่างไปโดยไม่ทับ. process ของ check ที่กำลังรันตอนถูก `kill -9` ยังทำงานต่อ (อยู่คนละ process group) — ปิดเองก่อนรันใหม่.
 - สถานะ: PASS / FAIL / SKIP (ไม่เกี่ยวกับเครื่องนี้) / BLOCKED (เกี่ยว แต่ขาดกล้อง, CUDA, SDK, หน่วยความจำ, disk หรือไฟล์). SKIP และ BLOCKED ไม่นับเป็น PASS. Exit code: 0 ผ่านทั้งหมด, 1 มี failure ใหม่, 3 ยังไม่ครบ, 130 ถูกหยุด.
 - แถว §8.1 ปิดได้จากการรันบน Jetson เท่านั้น; ส่วนที่ต้องทำมือ (clock step, จำนวน fd, scene ที่ saturate หนัก, 20× kill+reconnect ดู GPU memory, ฯลฯ) จะแสดงเป็น BLOCKED พร้อมเหตุผล.
 - เตรียมบน Orin: `git pull`; Python 3.10 ที่มี numpy, PyQt5, numba, h5py, psutil, pytest, cupy, harvesters; `GENICAM_GENTL64_PATH` (runner ลอง backend อื่นถ้า backend ใน `config/camera.json` เปิดไม่ได้); พื้นที่ว่างใน temp สำหรับ export ของ scan จริง (หลายสิบ GB ถ้าจะได้ scan 30/60 s เต็ม ไม่เช่นนั้น runner ย่อเวลา scan); ปิดแอปก่อนรัน; ถ้ามี Python >= 3.13 ให้รันเพิ่มด้วย `--python`.

@@ -175,7 +175,9 @@ def main():
         lost = "not countable" if missing is None else 0
         FACTS.update(cube_shape=[cube.shape[0], cube.shape[2]], cube_dtype=str(cube.dtype), raw_shape=list(sp.shape[1:]),
                      raw_dtype=str(sp.dtype), lines=int(cube.shape[1]), line_rate_hz=round(rate, 2),
-                     metadata_keys=sorted(meta), saturation_keys=sorted(c.last_scan_saturation or {}))
+                     metadata_keys=sorted(meta), saturation_keys=sorted(c.last_scan_saturation or {}),
+                     camera_hz=meta.get("frame_rate_hz") or getattr(c.backend, "frame_rate", lambda: None)(),
+                     exposure_ms=meta.get("exposure_ms"))
         held = c.preview_thread.held_bytes() if process else None
         return (f"cube {cube.shape} {cube.dtype}, raw {tuple(sp.shape)}, {rate:.2f} Hz ({meta['line_rate_source']}), "
                 f"frames missing {lost}, held {held}")

@@ -230,7 +230,8 @@ def worker(args) -> int:
                                  and float(meta.get("line_rate_hz") or 0) > 0          # no rate: one frame or none
                                  and lines >= 0.9 * args.seconds * float(meta["line_rate_hz"])),
                 "lines": lines, "line_rate_hz": meta.get("line_rate_hz"), "line_rate_source": meta.get("line_rate_source"),
-                "camera_hz": meta.get("frame_rate") or getattr(c.backend, "frame_rate", lambda: None)(),
+                "camera_hz": meta.get("frame_rate_hz") or getattr(c.backend, "frame_rate", lambda: None)(),
+                "exposure_ms": meta.get("exposure_ms"),
                 "lost_frames": lost, "wall_s": round(wall, 3), "finish_scan_s": round(finish["s"], 4),
                 "recorder_us": {k: stat("recorder_us").get(k) for k in ("p50", "p99", "max")},
                 "processing_us": {k: stat("processing_us").get(k) for k in ("p50", "p99", "max")},

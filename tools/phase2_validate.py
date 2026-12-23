@@ -2,9 +2,14 @@
 """One command for the whole Phase 2 validation (Phase 2B.5 validation infrastructure).
 
     python tools/phase2_validate.py                  # everything (about 1.5-2.5 h with a camera)
+    python tools/phase2_validate.py --record RUN     # manual results of a finished run (--item ID --result ... --note ...)
     python tools/phase2_validate.py --quick          # short durations: checks the runner and the obvious (~30 min)
     python tools/phase2_validate.py --list           # the checks, and why any would not run here
     python tools/phase2_validate.py --only suite.*   # ids or groups (globs, repeatable)
+
+The profile is chosen by itself: ``production`` on a Jetson, ``development`` elsewhere (the same checks and durations;
+only a production run can close section 8.1), ``quick`` with ``--quick``. Every run records a hash of the source files
+and, when the working tree is modified, the diff. A permanent validation tool of the project.
 
 It only *runs* what exists: the test files (one ``pytest`` process each, so the known Qt crash at interpreter exit of
 several files together cannot happen) and the tools under ``tools/``. It detects the platform, Python, camera, CUDA,
@@ -32,6 +37,7 @@ import copy
 import csv
 import datetime
 import fnmatch
+import hashlib
 import json
 import os
 import platform
@@ -51,13 +57,16 @@ RUNS = ROOT / "validation_runs"
 DOC = ROOT / "docs" / "phase2_architecture.md"
 GUARDED = ("config", "camera_profiles")
 PASS, FAIL, SKIP, BLOCKED = "PASS", "FAIL", "SKIP", "BLOCKED"
+#: absolute acceptance: every camera scan reaches this share of the frame rate the camera is configured for
+THROUGHPUT_MIN = 0.98
 IS_WINDOWS = os.name == "nt"
 #: vendor / optional libraries: a test or tool that only fails for want of one is BLOCKED, not FAIL
 SDKS = ("cupy", "harvesters", "genicam", "libximc", "ximea", "pyPOACamera", "poa", "h5py", "psutil", "pytest", "cv2",
         "PyQt5", "numba")
 
 #: failures that exist at the baseline and were accepted (docs 8.1.7): reported as FAIL (known), never as PASS.
-#: A failure is "known" only for the same test, on the platform where it was seen, with the same message.
+#: A failure is "known" only for the same test, on the platform where it was seen, failing in the test itself with the
+#: same exception message. Any other failure or error in the same file makes the file a new failure.
 KNOWN_FAILURES = {
     "tests/test_app_smoke.py::test_every_registered_module_opens_inside_the_shell": (False,
         "Left contains 2 more items, first extra item: 'Focus Map (bar target)'"),
@@ -72,7 +81,7 @@ PHASE_2B = ["process_prereqs", "ipc_messages", "acquisition_process", "acquisiti
 REGRESSION = ["acquisition", "app_smoke", "basic_saturation_detection", "calibration_provenance", "camera_backends",
               "camera_profile", "correction_status", "crash_guards", "dark_light_leak", "dark_temperature",
               "display_mailbox", "frame_exchange", "line_rate", "live_view_saturation", "module_contract",
-              "package_regression", "radiometric_auto", "raw_frames", "saturation_measurement",
+              "package_regression", "phase2_validate", "radiometric_auto", "raw_frames", "saturation_measurement",
               "saturation_profile_engine", "saturation_tracking", "scan_header_metadata", "scan_memory_controller",
               "scan_window", "smile_runtime", "spectral_resolution", "stage_device", "stage_failures", "stage_free",
               "wavelength_per_bin", "wavelength_range", "zero_copy"]
@@ -101,19 +110,19 @@ COVERAGE_81 = [
     ("test_display_ring.py tests/test_blob_outbox", ["suite.display_ring", "suite.blob_outbox"], ""),
     ("test_display_process.py` และ", ["suite.display_process", "suite.acquisition_proxy"], ""),
     ("display_latency.py", ["latency.display*"], ""),
-    ("A/B thread vs process ที่ 30/60 s", ["ab.camera.off", "ab.camera.off60"], ""),
+    ("A/B thread vs process ที่ 30/60 s", ["ab.camera.off", "ab.camera.off60", "throughput.*"], ""),
     ("CUDA context สองตัว", ["env.cuda", "ab.camera.off"], "GPU memory of the two contexts (tegrastats)"),
     ("process_camera_check.py --seconds 10", ["app.camera_check.camera"], ""),
     ("app_shutdown_check.py --mode both --runs 5", ["app.shutdown.*"], ""),
     ("GPU Runtime / Camera Resource Cleanup", ["env.cuda", "app.shutdown.camera", "app.camera_check.camera"],
      "20 kill + reconnect rounds watching GPU memory"),
     ("GigE: ฆ่า acquisition process", ["app.camera_check.camera"], ""),
-    ("process_recording_check.py --mode process --seconds 10", ["rec.*.camera", "rec.process.camera60"], ""),
+    ("process_recording_check.py --mode process --seconds 10", ["rec.*.camera", "rec.process.camera60", "throughput.*"], ""),
     ("test_recording_process.py` (ไฟล์เดี่ยว)", ["suite.recording_process"], ""),
     ("Linux: `rec_ack`", ["suite.recording_process"], ""),
     ("GPU saturation mask / keystone", ["env.cuda", "rec.process.camera", "ab.camera.off"],
      "keystone and saturation-mask calibrations must be present for the GPU paths to run"),
-    ("process_ab.py --seconds 30", ["ab.camera.off", "ab.camera.on"], ""),
+    ("process_ab.py --seconds 30", ["ab.camera.off", "ab.camera.on", "throughput.*"], ""),
     ("process_memory_check.py --seconds 30", ["memory.camera.*"], ""),
     ("test_recording_parity.py` (ไฟล์เดี่ยว)", ["suite.recording_parity"], ""),
 ]
@@ -152,8 +161,11 @@ def say(text: str) -> None:
 
 
 def interrupt_on_signals() -> None:
-    """A hangup or a kill request ends the run like Ctrl-C does: children killed, configuration restored."""
-    names = [n for n in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)]
+    """Ctrl-C, a hangup or a kill request end the run the same way: children killed, configuration restored. A second
+    one is ignored so that it cannot cut the cleanup short. A signal already ignored (``nohup``, a background job) stays
+    ignored."""
+    names = [n for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
+             if hasattr(signal, n) and signal.getsignal(getattr(signal, n)) != signal.SIG_IGN]
 
     def stop(signum, frame):
         for name in names:
@@ -380,6 +392,7 @@ class ConfigGuard:
         self.quarantine = run_dir / "quarantine"
         self.files: dict = {}
         self.forced: dict = {}                  # what force() wrote (ours: not reported as a change)
+        self.failed: dict = {}                  # files that could not be put back (yet)
         for name in GUARDED:
             folder = ROOT / name
             if folder.is_dir():
@@ -446,21 +459,26 @@ class ConfigGuard:
         for rel in current | set(self.files):
             path = ROOT / rel
             original = self.files.get(rel)
-            data = path.read_bytes() if path.exists() else None
-            if data == original:
-                continue
-            ours = data is not None and data == self.forced.get(rel)
-            if data is not None and not ours:
-                keep = self.quarantine / label / rel
-                keep.parent.mkdir(parents=True, exist_ok=True)
-                keep.write_bytes(data)
-            if original is None:
-                path.unlink()
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(original)
-            if not ours:
-                changed.append(rel)
+            try:
+                data = path.read_bytes() if path.exists() else None
+                if data == original:
+                    self.failed.pop(rel, None)
+                    continue
+                ours = data is not None and data == self.forced.get(rel)
+                if data is not None and not ours:
+                    keep = self.quarantine / label / rel
+                    keep.parent.mkdir(parents=True, exist_ok=True)
+                    keep.write_bytes(data)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+                if not ours:
+                    changed.append(rel)
+                self.failed.pop(rel, None)
+            except OSError as exc:              # e.g. still open by a process on Windows: go on with the others
+                self.failed[rel] = str(exc)
         # profile folders a check created are empty now
         profiles = ROOT / "camera_profiles"
         if profiles.is_dir():
@@ -474,6 +492,8 @@ class ConfigGuard:
 
     def done(self) -> None:
         """Everything is back: the copy of the configuration is not needed any more."""
+        if self.failed:                         # keep the copy and the pointer: the next run tries again
+            return
         if self.POINTER.exists():
             self.POINTER.unlink()
         shutil.rmtree(self.backup, ignore_errors=True)
@@ -562,6 +582,17 @@ def kill_tree(proc, watcher) -> None:
             pass
 
 
+def wait_interruptibly(proc, timeout: float) -> int:
+    """``proc.wait(timeout)`` in short slices: one long wait on Windows holds back Ctrl-C until the child ends."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            return proc.wait(min(0.5, max(0.01, end - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                raise
+
+
 def execute(cmd: list, env: dict, timeout: float, out: Path, err: Path) -> dict:
     """Run one command to files; whatever it leaves behind is killed and reported."""
     before = shm_names()
@@ -575,7 +606,7 @@ def execute(cmd: list, env: dict, timeout: float, out: Path, err: Path) -> dict:
         watcher.start()
         timed_out = False
         try:
-            code = proc.wait(timeout)
+            code = wait_interruptibly(proc, timeout)
         except subprocess.TimeoutExpired:
             timed_out, code = True, None
             kill_tree(proc, watcher)
@@ -773,6 +804,11 @@ def build_checks(env: dict, args, run_dir: Path) -> list:
             ab(f"ab.blas.{threads}", f"acquisition BLAS threads = {threads}", "off", 10, 2, 1, blas_extra, needs=blas_needs,
                env_extra={} if threads == "default" else {"HSI_ACQ_BLAS_THREADS": threads}, modes="process")
 
+    # ── absolute throughput: judged from the camera scans above ──
+    for mode in ("process", "thread"):
+        add(Check(f"throughput.{mode}", f"camera scans reach {THROUGHPUT_MIN:.0%} of the configured frame rate, {mode} mode",
+                  "derived", needs=real))
+
     # ── known issue: probe, not part of the verdict ──
     add(Check("probe.qt_shutdown", "known issue: five test files in one interpreter", "pytest", files=QT_PROBE_FILES,
               timeout=1800, informational=True))
@@ -895,12 +931,17 @@ def run_pytest(check: Check, env: dict, args, run_dir: Path) -> None:
         sdks = [case_sdk(message, text) for _, message, text in bad]
         if all(sdks):
             check.status, check.note = BLOCKED, f"{counts}; needs {', '.join(sorted(set(sdks)))}"
-        elif all(is_known(n, text) or s for (n, _, text), s in zip(bad, sdks)):
-            check.status, check.note = FAIL, f"{counts}; known at the baseline"
-            check.result["known"] = True
         else:
+            called = len(cases["failed"])          # an error (setup, teardown, collection) is never a known failure
+            new = [n for i, ((n, message, _), s) in enumerate(zip(bad, sdks))
+                   if not (s or (i < called and is_known(n, message)))]
             check.status = FAIL
-            check.note = f"{counts}: {', '.join(n.split('::')[-1] for n, _, _ in bad[:3])}"
+            if new:
+                check.result["new_failing_tests"] = new
+                check.note = f"{counts}; NEW: {', '.join(n.split('::')[-1] for n in new[:3])}"
+            else:
+                check.note = f"{counts}; known at the baseline"
+                check.result["known"] = True
     elif done["code"] not in (0, 5):
         check.status, check.note = FAIL, f"{counts}; the interpreter ended with exit code {done['code']} after the tests"
     elif cases["passed"] == 0:
@@ -952,6 +993,59 @@ def compare_modes(check: Check, run_dir: Path) -> None:
         check.note = f"process and thread mode disagree: {', '.join(differ)}; {check.note}"
 
 
+def camera_scans(checks: list, mode: str) -> list:
+    """``(check, line rate, configured rate or None)`` of every camera scan of ``mode`` that was measured.
+
+    The configured rate is what the camera reports for its settings (``frame_rate_hz``), never more than its exposure
+    time allows."""
+    found = []
+    for check in checks:
+        if check.id.startswith("ab.camera."):
+            scans = [s for s in check.result.get("scans", []) if s["mode"] == mode]
+        elif check.id.startswith(f"rec.{mode}.camera"):
+            scans = [check.result.get("facts") or {}]
+        else:
+            continue
+        for s in scans:
+            if not s.get("line_rate_hz"):
+                continue
+            hz, exposure = s.get("camera_hz"), s.get("exposure_ms")
+            expected = min(float(hz), 1000.0 / float(exposure)) if hz and exposure else (float(hz) if hz else None)
+            found.append((check, float(s["line_rate_hz"]), expected))
+    return found
+
+
+def run_throughput(check: Check, checks: list) -> None:
+    """The absolute criterion: relative A/B alone passes a system where both modes are too slow."""
+    mode = check.id.rsplit(".", 1)[1]
+    scans = camera_scans(checks, mode)
+    judged = [(c, rate, expected) for c, rate, expected in scans if expected]
+    check.result = {"minimum_share": THROUGHPUT_MIN,
+                    "judged": [{"check": c.id, "line_rate_hz": rate, "configured_hz": expected} for c, rate, expected in scans]}
+    check.shortened = "; ".join(sorted({c.shortened for c, _, _ in scans if c.shortened}))
+    worst = min(judged, key=lambda s: s[1] / s[2], default=None)
+    faster = [(c, rate, expected) for c, rate, expected in judged if rate > (2 - THROUGHPUT_MIN + 0.01) * expected]
+    figure = "" if worst is None else (f"lowest {worst[1]:.1f} of {worst[2]:.1f} Hz configured "
+                                       f"({worst[1] / worst[2]:.1%}) in {worst[0].id}")
+    missing = [name for name, seen in (("ab.camera.off", any(c.id == "ab.camera.off" for c, _, _ in judged)),
+                                       (f"rec.{mode}.camera", any(c.id == f"rec.{mode}.camera" for c, _, _ in judged)))
+               if not seen]
+    if worst is not None and worst[1] < THROUGHPUT_MIN * worst[2]:
+        check.status, check.note = FAIL, f"{figure}; {len(judged)} scans"
+    elif not scans:
+        check.status, check.note = BLOCKED, "no camera scan was measured in this run"
+    elif len(judged) < len(scans) or not judged:
+        check.status, check.note = BLOCKED, "the camera does not report its frame rate: nothing absolute to compare with"
+    elif faster:                    # a value left over from other settings would let a slow system through
+        c, rate, expected = faster[0]
+        check.status, check.note = BLOCKED, (f"{c.id} ran at {rate:.1f} Hz, above the {expected:.1f} Hz the camera reports: "
+                                             "that is not its configuration")
+    elif missing:
+        check.status, check.note = BLOCKED, f"{figure}; not measured: {', '.join(missing)}"
+    else:
+        check.status, check.note = PASS, f"{figure}; {len(judged)} scans"
+
+
 def judge_report(check: Check, done: dict, run_dir: Path) -> None:
     """Extra verdicts from a tool's own JSON report (the numbers are the tool's; the limits are docs 8.1.7)."""
     reports = run_dir / "reports"
@@ -986,8 +1080,12 @@ def judge_report(check: Check, done: dict, run_dir: Path) -> None:
         check.note = "; ".join(problems + notes)
         if problems:
             check.status = FAIL
-    if check.tool == "process_recording_check.py" and check.id.startswith("rec.thread."):
-        compare_modes(check, run_dir)
+    if check.tool == "process_recording_check.py":
+        path = reports / f"{check.id}.json"
+        if path.exists():
+            check.result["facts"] = json.loads(path.read_text(encoding="utf-8")).get("facts", {})
+        if check.id.startswith("rec.thread."):
+            compare_modes(check, run_dir)
     if check.tool == "process_memory_check.py":
         path = next((Path(a) for a in check.args if a.endswith(".json")), None)
         if path and path.exists():
@@ -1057,6 +1155,21 @@ def combine(statuses: list) -> str:
     return PASS if statuses else BLOCKED
 
 
+def row_status(row: dict, record: dict | None, env: dict) -> str:
+    """Status of a section 8.1 / 8.2 row from its automated evidence and, for a part done by hand, the recorded result.
+    A recorded result completes the automated evidence; it never replaces evidence that did not pass."""
+    status = row["automated"]
+    if row.get("manual"):
+        result = record and record["result"]
+        if result == FAIL:
+            status = FAIL
+        elif status == PASS:
+            status = result or BLOCKED
+    if status == PASS and row["section"] == "8.1" and not env.get("jetson"):
+        status = SKIP
+    return status
+
+
 def coverage(checks: list, env: dict, expected: list, quick: bool) -> dict:
     """Every row of sections 8.1 and 8.2 of the architecture document with the status of its evidence.
 
@@ -1076,6 +1189,7 @@ def coverage(checks: list, env: dict, expected: list, quick: bool) -> dict:
         return used, status, partial
     text = read(DOC)
     out = {}
+    manual_rows = 0
     for key, table, start in (("8.1", COVERAGE_81, "## 8.1 "), ("8.2", COVERAGE_82, "### 8.2 ")):
         a = text.find(start)
         heading = re.compile(r"^#{2,3} ", re.M).search(text, a + len(start)) if a >= 0 else None     # the section ends here
@@ -1090,18 +1204,18 @@ def coverage(checks: list, env: dict, expected: list, quick: bool) -> dict:
                 continue
             _, patterns, manual = entry
             used, evidence, partial = evidence_of(patterns)
-            status = evidence
             notes = [partial] if partial else []
+            row = {"row": name, "section": key, "evidence": evidence, "checks": [c.id for c in used], "manual": manual,
+                   "automated": evidence if patterns else PASS}          # nothing automated to wait for
             if manual:
+                manual_rows += 1
+                row["id"] = f"M{manual_rows}"
                 notes.append("by hand: " + manual)
-                if status == PASS:
-                    status = BLOCKED
             if key == "8.1" and not env.get("jetson"):
                 notes.append(f"evidence on {env.get('platform')} only ({evidence}); closes on a Jetson")
-                if status == PASS:
-                    status = SKIP
-            rows.append({"row": name, "status": status, "evidence": evidence, "checks": [c.id for c in used],
-                         "note": "; ".join(notes)})
+            row["note"] = "; ".join(notes)
+            row["status"] = row_status(row, None, env)
+            rows.append(row)
         out[key] = rows
     out["known_issues"] = []
     for name, patterns, note in KNOWN_ISSUES:
@@ -1188,7 +1302,10 @@ def markdown(env: dict, args, checks: list, cover: dict, verdict: str, seconds: 
            f"{'; config says ' + cam['configured'] if cam.get('configured') != cam.get('backend') else ''}) "
            f"{cam.get('width')}x{cam.get('height')}" if cam.get("ok") else f"- camera: **none** ({cam.get('error')})",
            f"- CUDA devices: {env.get('cuda_devices')}; shared memory: {env.get('shm_backend')}",
-           f"- profile: {'quick (short durations: not a production measurement)' if args.quick else 'full'}"
+           f"- source hash `{env.get('source_hash')}`"
+           f"{'; diff of the modified tree in `source/`' if env.get('source_patch') else ''}",
+           f"- profile: **{profile_of(env, args.quick)}**"
+           f"{' (short durations: not a production measurement)' if args.quick else ''}"
            f"{'; selection: ' + ' '.join(args.only) if args.only else ''}; took {seconds / 60:.1f} min", ""]
     counted = [c for c in checks if not c.informational]
     totals = {s: sum(c.status == s for c in counted) for s in (PASS, FAIL, SKIP, BLOCKED)}
@@ -1205,8 +1322,16 @@ def markdown(env: dict, args, checks: list, cover: dict, verdict: str, seconds: 
                 f"| `{c.id}` | {cell(c.note)} |" for c in sorted(attention, key=lambda c: (c.status != FAIL, c.status, c.id))]
         out.append("")
     for key, title in (("8.1", "Section 8.1: pending Orin validation"), ("8.2", "Section 8.2: before production")):
-        out += [f"## {title}", "", "| status | item | checks | notes |", "|---|---|---|---|"]
-        out += [f"| {r['status']} | {cell(r['row'])[:150]} | {cell(', '.join(r['checks'][:6]))} | {cell(r['note'])} |" for r in cover[key]]
+        out += [f"## {title}", "", "| status | by hand | item | checks | notes |", "|---|---|---|---|---|"]
+        out += [f"| {r['status']} | {r.get('id', '')} | {cell(r['row'])[:150]} | {cell(', '.join(r['checks'][:6]))} "
+                f"| {cell(r['note'])} |" for r in cover[key]]
+        out.append("")
+    records = cover.get("manual_records") or []
+    if records:
+        out += ["## Manual results (recorded after the run; the latest of an item counts)", "",
+                "| item | result | when | by | commit | note |", "|---|---|---|---|---|---|"]
+        out += [f"| {m['item']} | {m['result']} | {m['time']} | {cell(m.get('by') or '-')} | {cell(m.get('commit'))} "
+                f"| {cell(m['note'])} |" for m in records]
         out.append("")
     out += ["## Known issues (kept open)", "", "| evidence | issue | checks | note |", "|---|---|---|---|"]
     out += [f"| {r['status']} | {r['issue']} | {cell(', '.join(r['checks'][:5]))} | {cell(r['note'])} |" for r in cover["known_issues"]]
@@ -1246,9 +1371,128 @@ def markdown(env: dict, args, checks: list, cover: dict, verdict: str, seconds: 
             "shared memory behind",
             "- A/B: every scan complete, no lost frame in process mode (when countable), Keep Spectrogram off: process-mode "
             "line rate not more than 5 % below thread mode; the other numbers are measurements, compare them with docs 8.1.7",
-            "- a section 8.1 row closes only on a Jetson; rows with a part no check can do stay BLOCKED until it is done by hand",
+            f"- absolute throughput: every camera scan at least {THROUGHPUT_MIN:.0%} of the frame rate the camera is "
+            "configured for (BLOCKED when the camera does not report it)",
+            "- a section 8.1 row closes only on a Jetson; rows with a part no check can do stay BLOCKED until its result is "
+            "recorded with --record",
             "- thread mode stays the default and process mode opt-in until production validation on the Orin passes"]
     return "\n".join(out) + "\n"
+
+
+def profile_of(env: dict, quick: bool) -> str:
+    return "quick" if quick else "production" if env.get("jetson") else "development"
+
+
+def judge_run(checks: list, cover: dict, args) -> tuple:
+    """``(new failures, verdict, exit code)`` of the checks and the coverage rows."""
+    counted = [c for c in checks if not c.informational]
+    rows = [r for k in ("8.1", "8.2") for r in cover[k]]
+    failed = [c.id for c in counted if c.status == FAIL and not c.result.get("known")]
+    failed += [f"{r['id']} (recorded by hand)" for r in rows
+               if r["status"] == FAIL and r.get("id") and r["automated"] != FAIL]
+    incomplete = any(c.status != PASS for c in counted) or any(r["status"] != PASS for r in rows) \
+        or bool(args.only) or args.quick
+    return (failed, *(("FAIL", 1) if failed else ("INCOMPLETE", 3) if incomplete else ("PASS", 0)))
+
+
+# ══════════════════════════════════════════════════════════════
+#  what was validated: source hash and diff
+# ══════════════════════════════════════════════════════════════
+
+def git_bytes(*args) -> bytes:
+    try:
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60).stdout
+    except Exception:
+        return b""
+
+
+def file_digest(path: Path) -> str:
+    """sha256 of a text file with LF line endings, so that Windows and Linux checkouts of one commit agree."""
+    try:
+        return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def record_source(run_dir: Path) -> dict:
+    """Write ``source/``: a digest of every Python file (tracked or not) and, for a modified tree, the diff against HEAD."""
+    def listed(*args):
+        return [p for p in git_bytes("ls-files", "-z", *args).decode("utf-8", "replace").split("\0") if p]
+    tracked = listed("--", "*.py")
+    extra = sorted(set(listed("--others", "--exclude-standard")                        # new files
+                       + [p for p in listed("--others", "--ignored", "--exclude-standard", "--", "tools", "tests", "modules",
+                                            "controllers", "windows") if p.endswith(".py")]) - {""})
+    extra = [p for p in extra if not p.startswith("validation_runs/")]
+    names = sorted(set(tracked) | {p for p in extra if p.endswith(".py")})
+    if not names:                                              # a copy without git
+        names = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*.py")
+                       if "validation_runs" not in p.parts and "__pycache__" not in p.parts)
+    digests = [f"{file_digest(ROOT / name)}  {name}" for name in names]
+    folder = run_dir / "source"
+    folder.mkdir(parents=True, exist_ok=True)
+    listing = "\n".join(digests) + "\n"
+    (folder / "files.sha256").write_text(listing, encoding="utf-8")
+    patch = git_bytes("diff", "HEAD")
+    modified = bool(patch.strip() or extra)
+    if modified:
+        (folder / "working_tree.patch").write_bytes(patch)
+        (folder / "untracked.sha256").write_text("".join(f"{file_digest(ROOT / p)}  {p}\n" for p in extra), encoding="utf-8")
+    return {"source_hash": hashlib.sha256(listing.encode()).hexdigest()[:16], "source_patch": modified,
+            "source_files": len(names)}
+
+
+# ══════════════════════════════════════════════════════════════
+#  results recorded by hand, after the run
+# ══════════════════════════════════════════════════════════════
+
+def record_manual(run_dir: Path, item: str | None, result: str | None, note: str | None, by: str | None) -> int:
+    """Add one manual result to a finished run and rewrite its summary and results (nothing is run again)."""
+    path = run_dir / "results.json"
+    if not path.exists():
+        say(f"no results.json in {run_dir}")
+        return 2
+    data = json.loads(path.read_text(encoding="utf-8"))
+    cover, env = data["coverage"], data["environment"]
+    rows = {r["id"]: r for k in ("8.1", "8.2") for r in cover[k] if r.get("id")}
+    records = cover.get("manual_records") or []
+    if item is None:
+        latest = {m["item"]: m for m in records}
+        for key, row in rows.items():
+            done = latest.get(key)
+            say(f"  {key:<4} {row['status']:<8} {row['row'][:90]}")
+            say(f"       by hand: {row['manual']}" + (f"   [recorded {done['result']} {done['time']}]" if done else ""))
+        say(f"{len(rows)} items: --record {run_dir.name} --item ID --result PASS|FAIL|SKIP|BLOCKED --note \"what was seen\"")
+        return 0
+    if data["verdict"].startswith("RUNNING"):
+        say("this run did not finish: record after it has, or run it again")
+        return 2
+    if item not in rows or (result or "").upper() not in (PASS, FAIL, SKIP, BLOCKED) or not (note or "").strip():
+        say(f"need --item (one of {', '.join(rows)}), --result PASS|FAIL|SKIP|BLOCKED and --note")
+        return 2
+    records.append({"item": item, "row": rows[item]["row"], "result": result.upper(), "note": note.strip(),
+                    "by": by, "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "commit": git("rev-parse", "--short", "HEAD")})
+    cover["manual_records"] = records
+    latest = {m["item"]: m for m in records}
+    for key, row in rows.items():
+        row["status"] = row_status(row, latest.get(key), env)
+    checks = []
+    for c in data["checks"]:
+        check = Check(c["id"], c["title"], "recorded", env=c["env"], informational=c["informational"])
+        check.status, check.note, check.result = c["status"], c["note"], c["result"]
+        checks.append(check)
+    args = argparse.Namespace(quick=data["quick"], only=data["only"])
+    failed, verdict, code = judge_run(checks, cover, args)
+    if data["verdict"] == "INTERRUPTED":
+        verdict, code = "INTERRUPTED", 130
+    data.update(verdict=verdict, exit_code=code, new_failures=failed)
+    path.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "summary.md").write_text(markdown(env, args, checks, cover, verdict, data["seconds"]), encoding="utf-8")
+    say(f"recorded {item} {result.upper()}: the row is {rows[item]['status']}, the run is {verdict}")
+    commit = str(env.get("git_commit") or "")
+    if commit and not commit.startswith(records[-1]["commit"]):
+        say(f"  note: the run validated commit {commit[:7]}, this checkout is at {records[-1]['commit']}")
+    return 0
 
 
 def write_reports(run_dir: Path, env: dict, args, checks: list, seconds: float, expected: list,
@@ -1259,18 +1503,14 @@ def write_reports(run_dir: Path, env: dict, args, checks: list, seconds: float, 
         if check.status is None:
             check.status, check.note = BLOCKED, "interrupted before it ran" if interrupted else "not run yet"
     cover = coverage(checks, env, expected, args.quick)
-    counted = [c for c in checks if not c.informational]
-    new_failures = [c.id for c in counted if c.status == FAIL and not c.result.get("known")]
-    incomplete = any(c.status != PASS for c in counted) or any(r["status"] != PASS for k in ("8.1", "8.2") for r in cover[k]) \
-        or bool(args.only) or args.quick
-    verdict, code = (("FAIL", 1) if new_failures else ("INCOMPLETE", 3) if incomplete else ("PASS", 0))
+    new_failures, verdict, code = judge_run(checks, cover, args)
     if interrupted:
         verdict, code = "INTERRUPTED", 130
     elif running:
         verdict, code = "RUNNING (not finished: the runner stopped here if nothing is running)", 3
     public = {k: v for k, v in env.items() if not k.startswith("_")}
-    data = {"verdict": verdict, "exit_code": code, "quick": args.quick, "only": args.only, "environment": public,
-            "seconds": round(seconds), "new_failures": new_failures,
+    data = {"verdict": verdict, "exit_code": code, "profile": profile_of(env, args.quick), "quick": args.quick,
+            "only": args.only, "environment": public, "seconds": round(seconds), "new_failures": new_failures,
             "checks": [{"id": c.id, "title": c.title, "status": c.status, "note": c.note, "informational": c.informational,
                         "env": c.env, "result": c.result} for c in checks],
             "coverage": cover}
@@ -1320,7 +1560,18 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None, help="folder of this run's reports")
     ap.add_argument("--no-camera", action="store_true", help="do not touch the camera (its checks are BLOCKED)")
     ap.add_argument("--allow-stage-motion", action="store_true", help="also run the check that turns the physical stage")
+    ap.add_argument("--record", metavar="RUN", default=None,
+                    help="folder (or name under validation_runs/) of a finished run: list or add manual results")
+    ap.add_argument("--item", default=None, help="manual item id (M1...), with --record")
+    ap.add_argument("--result", default=None, help="PASS, FAIL, SKIP or BLOCKED, with --item")
+    ap.add_argument("--note", default=None, help="what was done and seen, with --item")
+    ap.add_argument("--by", default=None, help="who did it, with --item")
     args = ap.parse_args(argv)
+
+    if args.record:
+        folder = Path(args.record)
+        return record_manual((folder if folder.is_dir() else RUNS / args.record).resolve(),
+                             args.item, args.result, args.note, args.by)
 
     interrupt_on_signals()
     lock = take_lock()
@@ -1337,6 +1588,7 @@ def main(argv=None) -> int:
         say(f"  {env['platform']}, Python {env.get('python')}, RAM free {env.get('ram_available_gb')} GB, "
             f"CUDA {env.get('cuda_devices')}, {env.get('shm_backend')}, camera "
             f"{(cam.get('model') or cam.get('backend')) if cam.get('ok') else 'none (' + str(cam.get('error'))[:100] + ')'}")
+        say(f"  profile: {profile_of(env, args.quick)}" + (" (Jetson detected)" if env.get("jetson") else ""))
         if "pytest" in env.get("missing", []):
             say("  pytest is not installed for this interpreter: the test files are BLOCKED")
         if cam.get("ok") and not args.list:
@@ -1354,7 +1606,9 @@ def main(argv=None) -> int:
             return 0
         for folder in ("logs", "junit", "reports"):
             (run_dir / folder).mkdir(parents=True, exist_ok=True)
-        say(f"{len(checks)} checks -> {run_dir}")
+        env.update(record_source(run_dir))                  # before any check touches the configuration
+        say(f"{len(checks)} checks -> {run_dir}   (source {env['source_hash']}"
+            f"{', modified tree: diff saved' if env['source_patch'] else ''})")
         guard = ConfigGuard(run_dir)
         started = time.perf_counter()
         interrupted = False
@@ -1373,9 +1627,12 @@ def main(argv=None) -> int:
                             run_env_check(check, env)
                         elif check.kind == "pytest":
                             run_pytest(check, env, args, run_dir)
+                        elif check.kind == "derived":
+                            run_throughput(check, checks)
                         else:
                             run_tool(check, env, args, run_dir, guard)
                     except KeyboardInterrupt:
+                        check.status, check.note = BLOCKED, "interrupted while it ran"
                         raise
                     except Exception as exc:              # one check never takes the run down
                         check.status, check.note = FAIL, f"the runner failed: {type(exc).__name__}: {exc}"
@@ -1383,6 +1640,9 @@ def main(argv=None) -> int:
                         restored = guard.restore(check.id)
                         if restored:
                             check.result["configuration_restored"] = restored
+                        if guard.failed:
+                            check.status, check.result["known"] = FAIL, False
+                            check.note = f"configuration not restored: {guard.failed}; {check.note}"
                 known = " (known)" if check.result.get("known") else ""
                 took = f"{check.result['seconds']} s" if "seconds" in check.result else ""
                 say(f"{prefix} {check.status + known:<8} {check.id}  {took}  {check.note[:150]}")
@@ -1394,6 +1654,8 @@ def main(argv=None) -> int:
             say("interrupted: restoring the configuration and writing what there is")
         guard.restore("end")
         guard.done()
+        if guard.failed:
+            say(f"NOT restored: {guard.failed}\n  originals are in {guard.backup}; the next run tries again")
         seconds = time.perf_counter() - started
         verdict, code = write_reports(run_dir, env, args, checks, seconds, expected, interrupted)
         counted = [c for c in checks if not c.informational]
