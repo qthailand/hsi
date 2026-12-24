@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import sys
 import threading
+import time
 import types
 from types import SimpleNamespace
 
@@ -474,3 +475,117 @@ def test_genicam_mono12packed_is_unpacked_from_the_raw_buffer(genicam):
     assert camera.last_frame_info[1] == 2 and camera.last_fetch_timing is not None
     assert camera._ia.last_timeout == 0.1
     camera.close()
+
+
+# ───────────────────────────── GigE: close against reads of another thread ─────────────────────────────
+# The status of the acquisition process (and the GUI's temperature in thread mode) is read on another thread than the one
+# that closes the camera; a node read of a camera being destroyed is a native use-after-free (Orin, 2026-12-24).
+
+class _Watched:
+    """A node map that notes every node taken from it while ``when`` is set."""
+    def __init__(self, nodes, when):
+        self.nodes_, self.when, self.taken = nodes, when, []
+
+    def __getattr__(self, name):
+        if self.when.is_set():
+            self.taken.append(name)
+        return getattr(self.nodes_, name)
+
+
+def _status(camera):
+    return (camera.get_temperature(), camera.cooling_state(), camera.get_target_temperature(), camera.frame_rate(),
+            camera.sensor_bit_depth(), camera.target_temperature_range())
+
+
+def _camera_with_status_nodes(genicam):
+    camera = genicam()
+    camera.open()
+    nodes = camera._nm
+    nodes.n['AcquisitionFrameRate'] = _Node(nodes, 'AcquisitionFrameRate', 121.6)
+    nodes.n['SensorTemperatureControlState'] = _Node(nodes, 'SensorTemperatureControlState', 'SensorTempStable')
+    nodes.n['SensorTemperatureTarget'] = _Node(nodes, 'SensorTemperatureTarget', 20.0, -10.0, 30.0)
+    nodes.n['SensorPixelSize'] = _Node(nodes, 'SensorPixelSize', 'SensorBpp10')
+    camera._target_temp_node = 'SensorTemperatureTarget'            # what open() finds on a cooled camera
+    camera._cooling_state_node = 'SensorTemperatureControlState'
+    return camera
+
+
+def test_genicam_takes_no_node_while_another_thread_closes_the_camera(genicam):
+    camera = _camera_with_status_nodes(genicam)
+    before = _status(camera)
+    assert before == (36.0, 'Stable', 20.0, 121.6, 10, (-10.0, 30.0))
+    destroying, release = threading.Event(), threading.Event()
+    watched = camera._nm = _Watched(camera._nm, destroying)
+
+    def slow_destroy():
+        destroying.set()
+        release.wait(10)
+
+    camera._ia.destroy = slow_destroy
+    closer = threading.Thread(target=camera.close)
+    closer.start()
+    try:
+        assert destroying.wait(5)
+        started = time.perf_counter()
+        during = _status(camera)
+        with pytest.raises(RuntimeError, match='closing'):
+            camera.set_target_temperature(10.0)
+        waited = time.perf_counter() - started
+    finally:
+        release.set()
+        closer.join(10)
+    assert watched.taken == []
+    assert during == before            # the last readings, not "no such node": the host keeps them as the camera's state
+    assert waited < 2.0                # a status read never waits for the close (the heartbeat thread makes them)
+    assert camera.get_temperature() == -999.0 and camera.frame_rate() is None          # closed: as before
+
+
+def test_genicam_close_waits_for_a_node_read_in_progress(genicam):
+    camera = _camera_with_status_nodes(genicam)
+    reading, release, destroyed = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowNode:
+        @property
+        def value(self):
+            reading.set()
+            release.wait(10)
+            return 41.0
+
+    camera._nm.n['DeviceTemperature'] = SlowNode()
+    camera._ia.destroy = destroyed.set
+    result = []
+    reader = threading.Thread(target=lambda: result.append(camera.get_temperature()))
+    closer = threading.Thread(target=camera.close)
+    reader.start()
+    try:
+        assert reading.wait(5)
+        closer.start()
+        assert not destroyed.wait(0.3), 'the camera was destroyed under a node read'
+    finally:
+        release.set()
+        reader.join(10)
+        closer.join(10)
+    assert destroyed.is_set() and result == [41.0]
+
+
+def test_genicam_forgets_the_last_readings_when_it_opens_again(genicam):
+    camera = _camera_with_status_nodes(genicam)
+    assert camera.frame_rate() == 121.6 and camera.get_temperature() == 36.0
+    camera.close()
+    camera.open()                       # no status read before the next close: nothing of this session to serve
+    destroying, release, during = threading.Event(), threading.Event(), []
+
+    def slow_destroy():
+        destroying.set()
+        release.wait(10)
+
+    camera._ia.destroy = slow_destroy
+    closer = threading.Thread(target=camera.close)
+    closer.start()
+    try:
+        assert destroying.wait(5)
+        during = [camera.frame_rate(), camera.get_temperature()]
+    finally:
+        release.set()
+        closer.join(10)
+    assert during == [None, -999.0]     # not the 121.6 Hz and 36 C of the camera that was open before

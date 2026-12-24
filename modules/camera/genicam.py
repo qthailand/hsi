@@ -31,6 +31,8 @@ Quirks:
     ``set_bin`` retries a refused bin with a minimal ROI and restores the full frame
     afterwards; a ``default_bin`` that cannot be applied at ``open`` only prints a warning.
 """
+import contextlib
+import functools
 import logging
 import os
 import re
@@ -101,7 +103,8 @@ def unpack_mono12packed(src, out, shift):
     else:
         _unpack_mono12packed_numpy(src, out, shift)
 
-faulthandler.enable()
+if not faulthandler.is_enabled():          # whoever enabled it chose where the stacks go (diagnostics, pytest)
+    faulthandler.enable()
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +148,71 @@ def pixel_format_bits(name):
     return int(match.group(1)) if match else None
 
 
+CLOSE_WAIT_S = 5.0        # longest wait of a close for the node reads of other threads (one read is a GigE round trip)
+
+
+class _CloseGate:
+    """Keeps the node access of other threads and the destruction of the device apart.
+
+    The thread that closes the camera is not the one that asks for its status (the acquisition process's main thread,
+    the GUI in thread mode), and a node read of a device being destroyed is a use-after-free inside the producer: a
+    segfault on the Orin. Node access from such a thread goes through :meth:`access`, which never waits -- one of them
+    sends the heartbeat -- but refuses while a close runs; the close waits for the accesses already running.
+
+    Limit: after :data:`CLOSE_WAIT_S` the close goes on even with an access still running (a stuck link must not keep
+    the application from closing). Two threads calling ``close()`` at once are not serialised here; no caller does.
+    """
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._users = 0
+        self._closers = 0
+
+    @contextlib.contextmanager
+    def access(self):
+        """Yield True when nodes may be used until the block ends, False while the device is being closed."""
+        with self._changed:
+            allowed = not self._closers
+            if allowed:
+                self._users += 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._changed:
+                    self._users -= 1
+                    self._changed.notify_all()
+
+    @contextlib.contextmanager
+    def closing(self):
+        """Refuse new node access, wait for what runs, and hold it off until the block ends."""
+        with self._changed:
+            self._closers += 1
+            if not self._changed.wait_for(lambda: not self._users, CLOSE_WAIT_S):
+                logger.warning("GenICam close: a node read is still running after %.0f s; closing anyway",
+                               CLOSE_WAIT_S)
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._closers -= 1
+
+
+def _status_reading(missing):
+    """A status getter any thread may call: while the camera is being closed it returns what it returned last
+    (``missing(self)`` if it never ran) without touching the camera."""
+    def decorate(read):
+        @functools.wraps(read)
+        def guarded(self):
+            with self._gate.access() as allowed:
+                if not allowed:
+                    return self._last_status[read.__name__] if read.__name__ in self._last_status else missing(self)
+                value = self._last_status[read.__name__] = read(self)
+                return value
+        return guarded
+    return decorate
+
+
 class GenICamBackend(AbstractCameraBackend):
     """Backend for any GenICam camera reachable through a GenTL producer."""
 
@@ -186,6 +254,8 @@ class GenICamBackend(AbstractCameraBackend):
         self._h = None
         self._ia = None
         self._nm = None
+        self._gate = _CloseGate()            # close() against the status reads of other threads
+        self._last_status: dict = {}         # what the status getters returned last (served during a close)
 
         # state
         self._current_bin: int = 1
@@ -602,6 +672,7 @@ class GenICamBackend(AbstractCameraBackend):
         Raises:
             RuntimeError: no device was found.
         """
+        self._last_status.clear()
         self._h = Harvester()
         self._h.add_file(self.CTI_PATH)
         self._h.update()
@@ -652,20 +723,25 @@ class GenICamBackend(AbstractCameraBackend):
         if self._stop_event is not None:
             self._stop_event.set()
 
-        if self._ia is not None:
-            try:
-                self._ia.destroy()
-            except Exception:
-                pass
-        self._ia = None
-        self._nm = None
+        with self._gate.closing():           # no other thread is inside a node of this device from here
+            # each step is logged before it starts: a native crash in the producer then says which call it was in
+            if self._ia is not None:
+                logger.info("GenICam close: destroying the acquirer")
+                try:
+                    self._ia.destroy()
+                except Exception:
+                    pass
+            self._ia = None
+            self._nm = None
 
-        if self._h is not None:
-            try:
-                self._h.reset()
-            except Exception:
-                pass
-        self._h = None
+            if self._h is not None:
+                logger.info("GenICam close: resetting Harvester")
+                try:
+                    self._h.reset()
+                except Exception:
+                    pass
+            self._h = None
+            logger.info("GenICam close: done")
 
     #: Waits (s) before each AcquisitionStart attempt. After a binning/ROI change some cameras
     #: are busy re-configuring the sensor and answer the start command with GC_ERR_IO.
@@ -704,6 +780,7 @@ class GenICamBackend(AbstractCameraBackend):
     def _stop_device(self) -> None:
         """Stop the acquirer; errors are swallowed."""
         if self._ia is not None:
+            logger.info("GenICam: stopping the acquirer")
             try:
                 self._ia.stop()
             except Exception:
@@ -945,6 +1022,7 @@ class GenICamBackend(AbstractCameraBackend):
             return ((1 << bits) - 1) << (16 - bits)
         return super().saturation_level()
 
+    @_status_reading(lambda self: int(self._source_bits))
     def sensor_bit_depth(self) -> int:
         """Real data bits: the pixel format's bits, or ``SensorPixelSize`` if fewer (10-bit in Mono12Packed -> 10)."""
         bits = int(self._source_bits)
@@ -983,6 +1061,7 @@ class GenICamBackend(AbstractCameraBackend):
         """Always 0: this backend does not track dropped frames."""
         return 0
 
+    @_status_reading(lambda self: None)
     def frame_rate(self):
         """Return ``AcquisitionFrameRate`` (or ``AcquisitionFrameRateAbs``) in Hz, ``None`` if absent."""
         if self._nm is None:
@@ -996,6 +1075,7 @@ class GenICamBackend(AbstractCameraBackend):
                     return None
         return None
 
+    @_status_reading(lambda self: -999.0)
     def get_temperature(self) -> float:
         """Return the first of DeviceTemperature/Temperature/TemperatureAbs in degrees Celsius,
         or ``-999.0`` if none is available.
@@ -1011,6 +1091,7 @@ class GenICamBackend(AbstractCameraBackend):
                 return float(val)
         return -999.0
 
+    @_status_reading(lambda self: None)
     def cooling_state(self):
         """TEC regulation state from the state node (``"stable"``, ``"low"``, ``"high"``,
         ``"alert"`` on SVS cameras), or ``None`` if the camera has none."""
@@ -1025,6 +1106,7 @@ class GenICamBackend(AbstractCameraBackend):
         """True when ``open`` found a writable TEC set-point node (see ``TARGET_TEMPERATURE_NODES``)."""
         return self._nm is not None and self._target_temp_node is not None
 
+    @_status_reading(lambda self: None)
     def target_temperature_range(self):
         """``(min, max)`` of the set-point node in °C, or ``None``."""
         node = self._node(self._target_temp_node) if self.cooling_supported() else None
@@ -1035,6 +1117,7 @@ class GenICamBackend(AbstractCameraBackend):
         except Exception:
             return None
 
+    @_status_reading(lambda self: None)
     def get_target_temperature(self):
         """Value of the set-point node in °C, or ``None``."""
         if not self.cooling_supported():
@@ -1049,8 +1132,14 @@ class GenICamBackend(AbstractCameraBackend):
         """Switch the cooler on (if the camera has a switch node) and write the set-point.
 
         Raises:
-            RuntimeError: no set-point node, or the camera refused the value.
+            RuntimeError: no set-point node, the camera refused the value, or it is being closed.
         """
+        with self._gate.access() as allowed:
+            if not allowed:
+                raise RuntimeError("GenICam camera is closing")
+            self._write_target_temperature(temp_c)
+
+    def _write_target_temperature(self, temp_c: float) -> None:
         if not self.cooling_supported():
             raise RuntimeError("This GenICam camera has no writable target-temperature node")
         if self._cooler_enable_node is not None:
