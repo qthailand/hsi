@@ -474,8 +474,13 @@ class SaturationMeasureWidget(QWidget):
             if record.verified:
                 low, high = record.gain_range
                 head += f", level {record.level}, gain {low:g}-{high:g}"
-            tip = "\n".join([head] + [f"{p.value}: {p.role} - {p.reason}" for p in record.plateaus]
-                            + list(record.reasons) + ["", *row._details[-24:]])
+            used = [p for p in record.plateaus if p.role == "clipping"]
+            others = len(record.plateaus) - len(used)          # a high gain leaves hundreds: count them
+            reasons = list(record.reasons)
+            tip = "\n".join([head] + [f"{p.value}: {p.reason}" for p in used[:6]]
+                            + ([f"{others} other candidate value(s) not used"] if others else [])
+                            + reasons[:4] + ([f"… {len(reasons) - 4} more reasons"] if len(reasons) > 4 else [])
+                            + ["", *row._details[-8:]])
             row.set_state(record.status, f"{record.level} ✓" if record.verified else record.status, tip)
         if cancelled:
             for row in self._rows.values():

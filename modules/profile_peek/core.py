@@ -41,6 +41,8 @@ class PeekCurve:
         x_label, y_label: Axis captions with units, e.g. ``'wavelength (nm)'``.
         log_y: Draw ``y`` on a log scale (radiometric factors span decades).
         reference: Optional horizontal guide value, e.g. ``1.0`` for a relative response.
+        bars: Draw small bars (one per point, evenly spaced) instead of a line with axes.
+        highlight: With ``bars``, the ``x`` value whose bar is coloured and labelled.
     """
 
     x: np.ndarray
@@ -49,6 +51,8 @@ class PeekCurve:
     y_label: str = ""
     log_y: bool = False
     reference: Optional[float] = None
+    bars: bool = False
+    highlight: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,11 @@ class PeekData:
             open yet).
         actions: Further buttons, ``((key, label), ...)`` in order, e.g. ``(("capture",
             "Capture"),)``; a press closes the peek and the widget emits the key.
+        headline: The one value that matters, drawn large in the status colour, or ``''``.
+        headline_note: Small text beside the headline.
+        chips: Small boxes in a row, ``((top, bottom, color, active), ...)``: a caption, a value,
+            a key of :data:`COLORS` and whether it is the one in use.
+        details: Everything else, shown only as a tooltip.
     """
 
     title: str
@@ -74,6 +83,10 @@ class PeekData:
     warning: str = ""
     open_label: str = "Open ▸"
     actions: Tuple[Tuple[str, str], ...] = field(default_factory=tuple)
+    headline: str = ""
+    headline_note: str = ""
+    chips: Tuple[Tuple[str, str, str, bool], ...] = field(default_factory=tuple)
+    details: str = ""
 
 
 def _curve(x, y, **kwargs) -> PeekCurve:
@@ -210,7 +223,6 @@ SATURATION_STATES = {"verified": ("green", "verified"), "missing": ("red", "miss
                      "inconclusive": ("orange", "inconclusive"), "failed": ("orange", "failed"),
                      "incompatible": ("orange", "incompatible"), "invalid": ("orange", "unreadable"),
                      "gain_outside": ("orange", "gain outside")}
-_BIN_MARKS = {"verified": "✓", "inconclusive": "?", "failed": "✗", "invalid": "✗", "missing": "—"}
 
 
 def _number(value) -> str:
@@ -232,17 +244,23 @@ def _gain_text(gain_range) -> str:
     return f"gain {low:g}" if low == high else f"gain {low:g}–{high:g}"
 
 
-def _plateau_line(record) -> str:
-    """The clipping plateau's evidence, e.g. ``plateau 65504: absent at 62.5 ms, appears at 125 ms``."""
+def _plateau_lines(record) -> list:
+    """The clipping plateau's evidence, e.g. ``plateau 65504: absent at 62.5 ms, appears at 125 ms``,
+    and how many other candidates were not confirmed (their number only: a high digital gain
+    leaves hundreds)."""
     plateaus = list(getattr(record, "plateaus", ()) or ())
     if not plateaus:
-        return ""
+        return []
     level = getattr(record, "level", None)
     best = next((p for p in plateaus if p.value == level), None) or next(
-        (p for p in plateaus if p.role == "clipping"), plateaus[0])
-    reason = str(best.reason).replace("clipping plateau: ", "")
-    others = [f"{p.value} ({p.role})" for p in plateaus if p is not best]
-    return f"plateau {best.value}: {reason}" + (f"; also {', '.join(others)}" if others else "")
+        (p for p in plateaus if p.role == "clipping"), None)
+    lines = []
+    if best is not None:
+        lines.append(f"plateau {best.value}: {str(best.reason).replace('clipping plateau: ', '')}")
+    others = len(plateaus) - (best is not None)
+    if others:
+        lines.append(f"{others} other candidate value{'s' if others != 1 else ''} not used")
+    return lines
 
 
 def _top_histogram(record) -> Tuple[Optional["PeekCurve"], str]:
@@ -260,9 +278,14 @@ def _top_histogram(record) -> Tuple[Optional["PeekCurve"], str]:
     step = max(steps, key=lambda s: (plateau_pixels(s), s.get("exposure_ms", 0)))
     pairs = sorted((int(v), float(c)) for v, c in step["top_values"])
     curve = _curve([v for v, _ in pairs], [c for _, c in pairs], x_label="raw value (top of histogram)",
-                   y_label="pixels", log_y=all(c > 0 for _, c in pairs))
+                   y_label="pixels", bars=True, highlight=level)
     return curve, f"histogram {float(step.get('exposure_ms', 0)):g} ms, gain {float(step.get('gain', 0)):g} " \
                   f"(top {len(pairs)} values kept)"
+
+
+#: Bin status -> (chip colour, what the chip says without a level).
+_BIN_CHIPS = {"verified": ("green", "?"), "inconclusive": ("orange", "?"), "failed": ("orange", "failed"),
+              "invalid": ("orange", "bad file"), "missing": ("grey", "—")}
 
 
 def saturation_peek(camera: dict, record=None, bins: Sequence[dict] = (), state: str = "missing",
@@ -285,40 +308,37 @@ def saturation_peek(camera: dict, record=None, bins: Sequence[dict] = (), state:
         near_ratio: Share of the level that counts as near saturation.
 
     Returns:
-        PeekData: green for a verified level, red when missing, orange otherwise (with the reason
-        as its warning); the curve is the stored upper histogram when the record has one.
+        PeekData: the level as its headline, one chip per bin and the stored upper histogram as
+        bars; green for a verified level, red when missing, orange otherwise (with the reason as
+        its warning). Camera, format and evidence are in ``details``.
     """
     color, word = SATURATION_STATES.get(state, ("orange", state))
     active_bin = camera.get("bin")
     level = getattr(record, "level", None) if record is not None else None
     nominal = (getattr(record, "nominal_full_scale", None) if record is not None else None) \
         or camera.get("nominal_full_scale")
-    lines = [_join(camera.get("model") or "camera", camera.get("serial") or ""),
-             _join(camera.get("pixel_format") or "?",
-                   f"{camera.get('sensor_bits')}→{camera.get('delivered_bits')} bit",
-                   f"nominal {nominal}" if nominal else "")]
     if level is not None:
-        lines.append(_join(f"bin {active_bin}: {level}", f"near ≥ {_near(level, near_ratio)}",
-                           _gain_text(getattr(record, "gain_range", None))))
+        headline, note = str(level), f"near ≥ {_near(level, near_ratio)}"
+        gains = _gain_text(getattr(record, "gain_range", None))
     else:
-        gains = sorted(float(g) for g in (getattr(record, "gains_tested", ()) or ())) if record is not None else []
-        tested = _gain_text((gains[0], gains[-1])) if gains else ""
-        lines.append(_join(f"bin {active_bin}: {word}", f"tested {tested}" if tested else ""))
-    measured = str(getattr(record, "measured_at", "") or "") if record is not None else ""
-    if measured:
-        lines.append(f"measured {measured.replace('T', ' ')[:16]}")
-    marks = []
+        headline, note = word.capitalize(), f"bin {active_bin}"
+        tested = sorted(float(g) for g in (getattr(record, "gains_tested", ()) or ())) if record is not None else []
+        gains = f"tested {_gain_text((tested[0], tested[-1]))}" if tested else ""
+    measured = str(getattr(record, "measured_at", "") or "").replace("T", " ")[:16] if record is not None else ""
+    chips = []
     for entry in sorted(bins, key=lambda e: int(e["bin"])):
         b = int(entry["bin"])
+        chip_color, empty = _BIN_CHIPS.get(entry.get("status"), ("orange", "?"))
         value = entry.get("level")
-        text = f"{b} {_BIN_MARKS.get(entry.get('status'), '?')}{'' if value is None else value}"
-        marks.append(f"▶{text}" if b == active_bin else text)
-    if marks:
-        lines.append("bins " + "  ".join(marks))
+        chips.append((f"bin {b}", empty if value is None else str(value), chip_color, b == active_bin))
     curve, caption = _top_histogram(record) if record is not None else (None, "")
+    details = [_join(camera.get("model") or "camera", camera.get("serial") or ""),
+               _join(camera.get("pixel_format") or "?",
+                     f"{camera.get('sensor_bits')}→{camera.get('delivered_bits')} bit",
+                     f"nominal {nominal}" if nominal else ""),
+               f"measured {measured}" if measured else ""]
     if record is not None:
-        lines.append(_plateau_line(record))
-        lines.append(caption)
+        details += _plateau_lines(record) + [caption]
     warning = ""
     if state != "verified":
         if state == "missing":
@@ -328,8 +348,13 @@ def saturation_peek(camera: dict, record=None, bins: Sequence[dict] = (), state:
                        f"{_gain_text(getattr(record, 'gain_range', None))}: not checked")
         else:
             cause = reason or "; ".join(list(getattr(record, "reasons", ()) or ())[:1])
+            if len(cause) > 120:
+                cause = cause[:119].rstrip() + "…"
             warning = f"{word.capitalize()}: not checked" + (f" ({cause})" if cause else "")
-    return PeekData("Saturation level", color, tuple(l for l in lines if l), curve, warning, "Open ▸")
+    footer = _join(gains, f"measured {measured[:10]}" if measured else "")
+    return PeekData("Saturation level", color, (footer,) if footer else (), curve, warning, "Open ▸",
+                    headline=headline, headline_note=note, chips=tuple(chips),
+                    details="\n".join(l for l in details if l))
 
 
 def text_peek(title: str, value: str = "", details: Sequence[str] = (), color: str = "cyan",

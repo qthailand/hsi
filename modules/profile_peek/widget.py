@@ -21,8 +21,8 @@ Example:
 from __future__ import annotations
 
 import numpy as np
-from PyQt5.QtCore import QPoint, Qt, pyqtSignal
-from PyQt5.QtGui import QFont, QPalette
+from PyQt5.QtCore import QPoint, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QPainter, QPalette
 from PyQt5.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QToolButton,
                              QVBoxLayout, QWidget)
 
@@ -34,6 +34,8 @@ PEEK_WIDTH = 320
 PLOT_HEIGHT = 150
 #: Gap between the anchor and the popup (px).
 GAP = 6
+#: Height of a bar plot (px).
+BARS_HEIGHT = 92
 
 
 def _decade_ticks(y):
@@ -58,6 +60,61 @@ def _decade_ticks(y):
     if high - low < 1e-9 or sum(low <= t <= high for t in ticks) < 2:
         return None                                         # flatter than 1..9: automatic ticks
     return [[(t, f"{10.0 ** t:.3g}") for t in ticks], []]
+
+
+class _Bars(QWidget):
+    """A few evenly spaced bars (square-root height): the highlighted one in the status colour
+    with its count above it and its value below; the first value marks the other end."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(BARS_HEIGHT)
+        self.values, self.counts, self.highlight, self.color = [], [], None, QColor(COLORS["cyan"])
+
+    def set_bars(self, values, counts, highlight, color):
+        """Show one bar per ``(value, count)``; ``highlight`` is the value to mark (or ``None``)."""
+        self.values, self.counts = [float(v) for v in values], [float(c) for c in counts]
+        self.highlight, self.color = highlight, QColor(color)
+        self.update()
+
+    def paintEvent(self, event):
+        """Qt handler."""
+        if not self.values:
+            return
+        p = QPainter(self)
+        small = QFont(self.font())
+        small.setPointSizeF(max(6.0, small.pointSizeF() * 0.8))
+        p.setFont(small)
+        text = self.palette().color(QPalette.WindowText)
+        faint = QColor(text)
+        faint.setAlpha(70)
+        line = p.fontMetrics().height()
+        w, base = self.width(), self.height() - line - 2
+        slot = w / max(len(self.values), 6)
+        left = w - slot * len(self.values)                  # the top of the range sits at the right
+        peak = max(max(self.counts), 1.0) ** 0.5
+        marked = None
+        for i, (value, count) in enumerate(zip(self.values, self.counts)):
+            height = max(2.0, (base - line - 2) * (max(count, 0.0) ** 0.5) / peak)
+            bar = QRectF(left + i * slot + 2, base - height, slot - 4, height)
+            hit = self.highlight is not None and value == float(self.highlight)
+            p.fillRect(bar, self.color if hit else faint)
+            if hit:
+                marked = (bar, value, count)
+        p.fillRect(QRectF(0, base, w, 1), faint)
+
+        def label(x, y, string):
+            width = p.fontMetrics().horizontalAdvance(string) + 2
+            p.drawText(QRectF(min(max(x - width / 2, 0), w - width), y, width, line), Qt.AlignCenter, string)
+
+        p.setPen(text)
+        if marked is not None:
+            bar, value, count = marked
+            label(bar.center().x(), bar.top() - line - 1, f"{count:,.0f} px")
+            label(bar.center().x(), base + 2, f"{value:.0f}")
+        if marked is None or self.values[0] != marked[1]:
+            label(left + slot / 2, base + 2, f"{self.values[0]:.0f}")
+        p.end()
 
 
 class ProfilePeek(QFrame):
@@ -106,6 +163,24 @@ class ProfilePeek(QFrame):
         head.addWidget(self.title_label, 1)
         head.addWidget(self.close_btn)
         layout.addLayout(head)
+
+        value_row = QHBoxLayout()
+        value_row.setSpacing(10)
+        self.headline_label = QLabel()
+        big = QFont(self.headline_label.font())
+        big.setPointSizeF(big.pointSizeF() * 2.2)
+        big.setBold(True)
+        self.headline_label.setFont(big)
+        self.headline_note = QLabel()
+        value_row.addWidget(self.headline_label)
+        value_row.addWidget(self.headline_note, 1, Qt.AlignBottom)
+        layout.addLayout(value_row)
+        self._chips_row = QHBoxLayout()
+        self._chips_row.setSpacing(4)
+        self.chip_labels = []
+        layout.addLayout(self._chips_row)
+        self.bars = _Bars()
+        layout.addWidget(self.bars)
 
         # the host's pyqtgraph background (pg.setConfigOption), like every other plot of the host
         self.plot = pg.PlotWidget(background="default")
@@ -175,9 +250,19 @@ class ProfilePeek(QFrame):
         self.open_btn.setText(data.open_label)
         self.open_btn.setVisible(bool(data.open_label))
         self._set_actions(data.actions)
+        self.headline_label.setText(data.headline)
+        self.headline_label.setStyleSheet(f"color: {color};")
+        self.headline_label.setVisible(bool(data.headline))
+        self.headline_note.setText(data.headline_note)
+        self.headline_note.setVisible(bool(data.headline_note))
+        self._set_chips(data.chips)
+        self.setToolTip(data.details)
         curve = data.curve
-        self.plot.setVisible(curve is not None)
-        if curve is not None:
+        self.bars.setVisible(curve is not None and curve.bars)
+        self.plot.setVisible(curve is not None and not curve.bars)
+        if curve is not None and curve.bars:
+            self.bars.set_bars(curve.x, curve.y, curve.highlight, color)
+        elif curve is not None:
             item = self.plot.getPlotItem()
             y = np.asarray(curve.y, dtype=np.float64)
             if curve.log_y:
@@ -194,6 +279,23 @@ class ProfilePeek(QFrame):
             item.enableAutoRange()
         self._fit_text()
         self.adjustSize()
+
+    def _set_chips(self, chips):
+        while self._chips_row.count():
+            widget = self._chips_row.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        self.chip_labels = []
+        for top, bottom, name, active in chips:
+            color = QColor(COLORS.get(name, COLORS["grey"]))
+            fill = f"rgba({color.red()}, {color.green()}, {color.blue()}, 60)" if active else "transparent"
+            chip = QLabel(f"{top}\n{bottom}")
+            chip.setAlignment(Qt.AlignCenter)
+            chip.setStyleSheet(f"QLabel {{ border: {2 if active else 1}px solid {color.name()}; border-radius: 6px;"
+                               f" background: {fill}; padding: 2px; font-weight: {'bold' if active else 'normal'}; }}")
+            self._chips_row.addWidget(chip, 1)
+            self.chip_labels.append(chip)
 
     def _fit_text(self):
         """Give the word-wrapped labels the height their text needs at the popup's fixed width.

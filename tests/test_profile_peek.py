@@ -348,26 +348,53 @@ def test_saturation_peek_shows_the_active_profile_and_every_bin():
     from modules.profile_peek import saturation_peek
     peek = saturation_peek(SAT_CAMERA, _sat_record(), SAT_BINS, "verified")
     assert peek.title == "Saturation level" and peek.color == "green" and peek.warning == ""
-    assert peek.lines[0] == "Apollo-M MAX · CAMP7161"                              # camera identity
-    assert peek.lines[1] == "RAW16 · 12→16 bit · nominal 65520"                     # format, bits, nominal
-    assert peek.lines[2] == "bin 2: 65504 · near ≥ 64194 · gain 1–200"              # level, near, gain range
-    assert peek.lines[3] == "measured 2026-11-27 13:21"
-    assert peek.lines[4] == "bins 1 ✓65504  ▶2 ✓65504  3 ?"                        # every bin, active marked
-    assert peek.lines[5].startswith("plateau 65504: absent at 125 ms, appears at 250 ms; also 65520")
-    assert peek.lines[6] == "histogram 1000 ms, gain 1 (top 3 values kept)"         # the step with most plateau
-    assert peek.curve.log_y and list(peek.curve.x) == [65472, 65488, 65504]        # stored upper histogram
+    assert peek.headline == "65504" and peek.headline_note == "near ≥ 64194"        # the one value
+    assert peek.lines == ("gain 1–200 · measured 2026-11-27",)
+    assert peek.chips == (("bin 1", "65504", "green", False), ("bin 2", "65504", "green", True),
+                          ("bin 3", "?", "orange", False))                      # every bin, active marked
+    details = peek.details.split("\n")                                          # tooltip only
+    assert details[0] == "Apollo-M MAX · CAMP7161"
+    assert details[1] == "RAW16 · 12→16 bit · nominal 65520"
+    assert "plateau 65504: absent at 125 ms, appears at 250 ms" in details
+    assert "1 other candidate value not used" in details
+    assert details[-1] == "histogram 1000 ms, gain 1 (top 3 values kept)"       # the step with most plateau
+    assert peek.curve.bars and peek.curve.highlight == 65504
+    assert list(peek.curve.x) == [65472, 65488, 65504]                          # stored upper histogram
     assert list(peek.curve.y) == [70.0, 80.0, 50000.0] and peek.open_label == "Open ▸" and not peek.actions
     assert saturation_peek(SAT_CAMERA, _sat_record(steps=False), SAT_BINS, "verified").curve is None
+
+
+def test_saturation_peek_stays_small_with_hundreds_of_candidates(app):
+    """A high digital gain leaves hundreds of unconfirmed values: they were all listed in the
+    peek, which grew taller than the screen."""
+    import dataclasses
+    from modules.contracts import PlateauValue
+    from modules.profile_peek import ProfilePeek, saturation_peek
+    record = _sat_record()
+    noise = tuple(PlateauValue(59000 + 32 * i, "unconfirmed", "seen at one exposure only") for i in range(150))
+    record = dataclasses.replace(record, plateaus=record.plateaus[:1] + noise)
+    data = saturation_peek(SAT_CAMERA, record, SAT_BINS, "verified")
+    assert "150 other candidate values not used" in data.details and "59000" not in data.details
+    peek = ProfilePeek()
+    try:
+        peek.set_data(data)
+        peek.popup()
+        app.processEvents()
+        assert peek.height() < 360 and peek.bars.isVisible() and not peek.plot.isVisible()
+    finally:
+        peek.close()
+        peek.deleteLater()
 
 
 def test_saturation_peek_says_why_the_level_is_not_used():
     from modules.profile_peek import saturation_peek
     missing = saturation_peek(dict(SAT_CAMERA, bin=4), None, SAT_BINS, "missing", "no saturation profile for bin 4")
-    assert missing.color == "red" and missing.curve is None and "bin 4: missing" in missing.lines
+    assert missing.color == "red" and missing.curve is None
+    assert (missing.headline, missing.headline_note) == ("Missing", "bin 4")
     assert missing.warning == "Bin 4 not measured: raw clipping is not checked"
     inconclusive = saturation_peek(SAT_CAMERA, _sat_record(status="inconclusive"), SAT_BINS, "inconclusive")
     assert inconclusive.color == "orange" and "levels differ between gains" in inconclusive.warning
-    assert inconclusive.lines[2] == "bin 2: inconclusive · tested gain 1–200"
+    assert inconclusive.headline == "Inconclusive" and inconclusive.lines[0].startswith("tested gain 1–200")
     incompatible = saturation_peek(SAT_CAMERA, _sat_record(), SAT_BINS, "incompatible",
                                    "serial number 'OTHER' != 'CAMP7161'")
     assert incompatible.color == "orange" and "serial number" in incompatible.warning
@@ -408,7 +435,8 @@ def test_scan_controller_saturation_peek_reads_the_profiles_only(tmp_path):
     fake = ScanController.__new__(ScanController)
     fake.camera_profile, fake.backend, fake.config = profile, _NoCamera(), NS(camera_backend="poa")
     peek = ScanController.saturation_peek_data(fake)
-    assert peek.color == "green" and peek.lines[4] == "bins 1 ✓65504  ▶2 ✓65504  3 ?"
+    assert peek.color == "green"
+    assert [(c[1], c[3]) for c in peek.chips] == [("65504", False), ("65504", True), ("?", False)]
     assert _tree_hash(tmp_path) == before                                   # nothing written
     fake.backend.current_bin = 4
     assert ScanController.saturation_peek_data(fake).color == "red"         # bin 4 not measured
@@ -455,7 +483,8 @@ def test_the_saturation_row_peeks_and_open_opens_the_measurement_window(app):
         app.processEvents()
         peek = host._profile_peek
         assert peek.isVisible() and peek.title_label.text() == "Saturation level" and opened == []
-        assert peek.plot.isVisible() and "▶2" in peek.lines_label.text()
+        assert peek.bars.isVisible() and peek.headline_label.text() == "65504"
+        assert [c.text() for c in peek.chip_labels][1] == "bin 2\n65504"
         peek.open_btn.click()
         assert opened == ["window"]                                         # opens it; measures nothing
     finally:
