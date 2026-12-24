@@ -114,6 +114,50 @@ def test_the_known_test_failing_in_its_setup_is_new(runner):
     assert check.status == runner.FAIL and not check.result.get("known"), check.note
 
 
+def test_a_missing_vendor_library_is_blocked_not_new(runner):
+    check = pytest_check(runner, """
+        import pytest
+
+        @pytest.fixture
+        def camera():
+            raise FileNotFoundError("POA SDK library not found at /x/libPlayerOneCamera.so.")
+
+        def test_setup(camera):
+            pass
+
+        def test_call():
+            raise FileNotFoundError("POA SDK library not found at /x/libPlayerOneCamera.so.")
+    """)
+    assert check.status == runner.BLOCKED and check.note.endswith("needs pyPOACamera"), check.note
+
+
+def test_another_missing_file_is_a_failure(runner):
+    check = pytest_check(runner, """
+        def test_call():
+            raise FileNotFoundError("no such file: calibration.npz")
+    """)
+    assert check.status == runner.FAIL and not check.result.get("known"), check.note
+
+
+def test_scan_length_counts_the_held_scans_and_dev_shm(runner):
+    # an AGX Orin with the fxo992: 63 GB free, 30.7 GB of /dev/shm, 121.6 Hz x 1280 x 1024
+    orin = {"_ram_available": 58.7 * 2 ** 30, "dev_shm_free_gb": 30.68,
+            "camera": {"height": 1024, "width": 1280, "frame_rate": 121.6}}
+    assert runner.scan_seconds(orin, "camera", 30) == 30                          # raw and record, two scans held
+    assert runner.scan_seconds(orin, "camera", 60, raw=False, share=0.6, held=1) == 60
+    assert runner.scan_seconds(orin, "camera", 60, share=0.6) < 40                # /dev/shm holds no two 60 s scans
+    small = dict(orin, dev_shm_free_gb=4.0)
+    assert runner.scan_seconds(small, "camera", 30) < 6
+
+
+def test_the_crash_log_of_a_check_is_kept(runner):
+    folder = run_dir(runner)
+    code = "import tempfile, os; open(os.path.join(tempfile.gettempdir(), 'hsi_pytest_crash.log'), 'w').write('stack')"
+    runner.execute([sys.executable, "-c", code], runner.clean_env({}), 60, folder / "logs" / "x.out.log",
+                   folder / "logs" / "x.err.log")
+    assert (folder / "logs" / "x.crash.log").read_text() == "stack"
+
+
 # ── timeout, leftovers, restoration ───────────────────────────
 
 TOOL = """
@@ -367,10 +411,37 @@ def test_a_manual_result_never_replaces_automated_evidence(runner):
     assert runner.row_status(row(P), record(P), {"jetson": False}) == runner.SKIP
 
 
-def test_record_adds_a_result_without_running_anything(runner, monkeypatch):
-    runner.DOC = Path(__file__).resolve().parents[1] / "docs" / "phase2_architecture.md"
-    if not runner.DOC.exists():
+def document(runner, leave_out=()):
+    """An architecture document with one row for every row the runner knows (not the repository's: an old copy of that
+    must not change what these tests see)."""
+    def table(title, entries):
+        return [title, "", "| step | item |", "|---|---|",
+                *[f"| x | {e[0]} |" for e in entries if e[0] not in leave_out], ""]
+    path = runner.ROOT / "doc.md"
+    path.write_text("\n".join(table("## 8.1 pending", runner.COVERAGE_81) + table("### 8.2 before", runner.COVERAGE_82)
+                              + ["## 9. end", ""]), encoding="utf-8")
+    runner.DOC = path
+
+
+def test_the_repository_document_has_every_row_the_runner_knows(runner):
+    path = Path(__file__).resolve().parents[1] / "docs" / "phase2_architecture.md"
+    if not path.exists():
         pytest.skip("no architecture document in this checkout")
+    text = path.read_text(encoding="utf-8")
+    lacking = [e[0] for e in runner.COVERAGE_81 + runner.COVERAGE_82 if e[0] not in text]
+    assert not lacking, f"docs/phase2_architecture.md is not the runner's: copy it from the repository ({lacking[:3]})"
+
+
+def test_a_row_the_document_lacks_is_blocked_not_dropped(runner):
+    document(runner, leave_out=("date -s",))
+    cover = runner.coverage([], {"platform": "test", "jetson": True}, [], False)
+    lacking = [r for r in cover["8.1"] if r["row"].startswith("not in docs/")]
+    assert [r["status"] for r in lacking] == [runner.BLOCKED] and "date -s" in lacking[0]["row"]
+    assert len(cover["8.1"]) == len(runner.COVERAGE_81)
+
+
+def test_record_adds_a_result_without_running_anything(runner, monkeypatch):
+    document(runner)
     folder = run_dir(runner, "20260101-000000_abc")
     env = {"platform": "jetson", "jetson": True, "git_commit": "abc", "python": "3.10", "camera": {"ok": False}}
     ran = runner.Check("suite.journal", "t", "pytest")

@@ -113,7 +113,15 @@ def run_once(mode, args, png=None):
     quit_line = next((ln for ln in text.splitlines() if ln.startswith("CHILD quit")), "")
     frames = next((ln for ln in text.splitlines() if ln.startswith("CHILD frames")), "")
     return {"code": proc.returncode, "seconds": round(total, 1), "survivors": survivors, "noise": noise,
-            "quit": quit_line, "frames": frames, "spawned": len(seen), "tail": text.splitlines()[-6:]}
+            "quit": quit_line, "frames": frames, "spawned": len(seen), "tail": text.splitlines()[-6:],
+            "crash": crash_report(text)}
+
+
+def crash_report(text: str, lines: int = 80) -> list:
+    """The part of the output from the first native crash on (faulthandler prints every thread's stack there)."""
+    all_lines = text.splitlines()
+    start = next((i for i, ln in enumerate(all_lines) if "Fatal Python error" in ln or "access violation" in ln), None)
+    return [] if start is None else all_lines[max(0, start - 5):start + lines]
 
 
 def _alive(proc) -> bool:
@@ -154,6 +162,8 @@ def main() -> int:
                   f"{r['quit']} spawned={r['spawned']} survivors={r['survivors']} noise={len(r['noise'])}", flush=True)
             for ln in r["noise"][:4]:
                 print("        ", ln)
+            for ln in r["crash"]:                     # a child process that crashed: the only copy of its stack
+                print("        |", ln)
             if r["code"] != 0:
                 print("        tail:", r["tail"])
     print(f"\n{'all runs clean' if not bad else str(bad) + ' run(s) NOT clean'}")

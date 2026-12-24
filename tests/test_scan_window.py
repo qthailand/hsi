@@ -472,17 +472,25 @@ def test_three_columns_live_view_cube_preview_settings():
     app = QApplication.instance() or QApplication([])
     win = ScanWindow(app_config.AppConfig())
     win.resize(1500, 800); win.show(); app.processEvents()
-    columns = win.columns_splitter
-    assert [columns.widget(i) for i in range(3)][1:] == [win.cube_preview_group, win.inspector]
-    left, centre, right = columns.sizes()
-    assert centre > left and centre > right and right >= INSPECTOR_MIN_WIDTH
-    win.resize(1900, 800); app.processEvents()
-    assert columns.sizes()[1] > centre and columns.sizes()[2] == right           # only the preview grows
-    start, stop = win.start_scan_btn, win.stop_scan_btn
-    bottom = win.inspector.mapTo(win, win.inspector.rect().bottomLeft()).y()
-    assert start.isVisible() and not stop.isVisible() and start.mapTo(win, start.rect().bottomLeft()).y() <= bottom
-    assert win.viewer.start_btn is start and win.viewer.stop_btn is stop   # the image has no buttons of its own
-    win.close()
+    try:                              # an open window keeps a render thread: Qt aborts if it is collected running
+        columns = win.columns_splitter
+        assert [columns.widget(i) for i in range(3)][1:] == [win.cube_preview_group, win.inspector]
+        left, centre, right = columns.sizes()
+        assert centre > left and centre > right and right >= INSPECTOR_MIN_WIDTH
+        wider = max(win.width(), 1500) + 400          # relative: fonts can force a window wider than asked
+        win.resize(wider, 800)
+        end = time.monotonic() + 5.0                  # on a real display the window manager answers later
+        while (win.width() < wider or columns.sizes()[1] <= centre) and time.monotonic() < end:
+            app.processEvents(); time.sleep(0.01)
+        if win.width() < wider:
+            pytest.skip(f"this screen does not allow a {wider} px wide window")
+        assert columns.sizes()[1] > centre and columns.sizes()[2] == right           # only the preview grows
+        start, stop = win.start_scan_btn, win.stop_scan_btn
+        bottom = win.inspector.mapTo(win, win.inspector.rect().bottomLeft()).y()
+        assert start.isVisible() and not stop.isVisible() and start.mapTo(win, start.rect().bottomLeft()).y() <= bottom
+        assert win.viewer.start_btn is start and win.viewer.stop_btn is stop   # the image has no buttons of its own
+    finally:
+        win.close()
 
 
 def test_the_pinned_start_and_stop_drive_the_scan_and_follow_its_state():

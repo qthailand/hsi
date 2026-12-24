@@ -209,6 +209,8 @@ def missing_sdk(line: str) -> str | None:
 
     Only the line of the exception that ended a check counts: the application logs "No module named 'cupy'" on every
     start of a machine without CUDA, which says nothing about why a check failed."""
+    if re.match(r"(E\s+)?FileNotFoundError: POA SDK library not found\b", line):
+        return "pyPOACamera"                # its binding loads the native library itself (no aarch64 copy in the tree)
     match = re.search(r"(?:ModuleNotFoundError|ImportError): No module named '([\w.]+)'", line)
     name = match.group(1).split(".")[0] if match else ""
     return name if name in SDKS else None
@@ -222,13 +224,14 @@ def exception_line(text: str) -> str:
 
 def raised_sdk(line: str) -> str | None:
     """:func:`missing_sdk` when the exception of this line *is* the import error (not one that only quotes it)."""
-    return missing_sdk(line) if re.match(r"(E\s+)?(ModuleNotFoundError|ImportError):", line) else None
+    return missing_sdk(line) if re.match(r"(E\s+)?(ModuleNotFoundError|ImportError|FileNotFoundError):", line) else None
 
 
 def case_sdk(message: str, text: str) -> str | None:
     """:func:`missing_sdk` of a failed test (junit ``message`` and report)."""
     first = (message.strip().splitlines() or [""])[0]
-    wrapped = first == "collection failure" or first.startswith("failed on ")
+    wrapped = first in ("collection failure", "test setup failure", "test teardown failure") \
+        or first.startswith("failed on ")                          # the older wording is pytest 4's
     return raised_sdk(exception_line(text) if wrapped else first)
 
 
@@ -252,6 +255,15 @@ def clean_env(extra: dict) -> dict:
     if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
     env.update(extra)
+    return env
+
+
+def suite_env(extra: dict) -> dict:
+    """:func:`clean_env` for the test files: on Linux offscreen even with a desktop session, so that a window manager
+    cannot change a result."""
+    env = clean_env(extra)
+    if sys.platform.startswith("linux") and "QT_QPA_PLATFORM" not in extra:
+        env["QT_QPA_PLATFORM"] = "offscreen"
     return env
 
 
@@ -634,6 +646,12 @@ def execute(cmd: list, env: dict, timeout: float, out: Path, err: Path) -> dict:
             os.unlink("/dev/shm/" + name)
         except OSError:
             pass
+    crash = Path(scratch) / "hsi_pytest_crash.log"           # tests/conftest.py: native crashes, Qt fatal messages
+    try:
+        if crash.stat().st_size:
+            shutil.copyfile(crash, out.with_name(out.name.replace(".out.log", "") + ".crash.log"))
+    except OSError:
+        pass
     shutil.rmtree(scratch, ignore_errors=True)
     return {"code": code, "timed_out": timed_out, "seconds": round(time.perf_counter() - started, 1),
             "leftover_processes": leftovers, "leaked_shm": leaked,
@@ -781,11 +799,11 @@ def build_checks(env: dict, args, run_dir: Path) -> list:
     short = 3 if quick else 30
     ab("ab.synthetic.off", "synthetic (frame loss countable)", "off", 3 if quick else 8, 1 if quick else 3,
        1 if quick else 3, ["--synthetic"])
-    used = scan_seconds(env, "camera", short, raw=False, share=0.6) or 2
+    used = scan_seconds(env, "camera", short, raw=False, share=0.6, held=1 if quick else 2) or 2
     ab("ab.camera.off", "camera, primary benchmark", "off", used, 1 if quick else 3, 1 if quick else 3, needs=real,
        shortened=cut("ab.camera.off", used, short))
     if not quick:
-        used = scan_seconds(env, "camera", 60, raw=False, share=0.6)
+        used = scan_seconds(env, "camera", 60, raw=False, share=0.6, held=1)        # one scan per worker
         if used is None:
             add(Check("ab.camera.off60", "A/B camera, long scans", "env", info="nomemory", needs=real))
         else:
@@ -819,17 +837,21 @@ def build_checks(env: dict, args, run_dir: Path) -> list:
     return checks
 
 
-def scan_seconds(env: dict, name: str, wanted: int, raw: bool = True, share: float = 0.35,
-                 exports: int = 0) -> int | None:
+def scan_seconds(env: dict, name: str, wanted: int, raw: bool = True, share: float = 0.5,
+                 exports: int = 0, held: int = 2) -> int | None:
     """Scan length that fits the free RAM (at most ``wanted``), ``None`` if not even 2 s.
 
-    Two scans' blocks (the last scan is held until the next one starts) within ``share`` of the free RAM: raw plus record
-    with Keep Spectrogram, record alone without. ``exports`` full copies must also fit the free disk space."""
+    The blocks of ``held`` scans (the last scan is held until the next one starts, so two in a process that scans more
+    than once) within ``share`` of the free RAM and, on Linux, within 90 % of the free ``/dev/shm`` (process mode): raw
+    plus record with Keep Spectrogram, record alone without. ``exports`` full copies must also fit the free disk space."""
     cam = env.get("camera") or {}
     height, width = (cam.get("height") or 1100, cam.get("width") or 1608) if name == "camera" else (552, 804)
     rate = (cam.get("frame_rate") if name == "camera" else 100.0) or 125.0
     frame_bytes = rate * height * width * 2
-    seconds = int(share * env.get("_ram_available", 4 * 2 ** 30) / (2 * frame_bytes * (1.5 if raw else 1.0)))
+    per_second = held * frame_bytes * (1.5 if raw else 1.0)
+    seconds = int(share * env.get("_ram_available", 4 * 2 ** 30) / per_second)
+    if env.get("dev_shm_free_gb") is not None:
+        seconds = min(seconds, int(0.9 * env["dev_shm_free_gb"] * 2 ** 30 / per_second))
     if exports:
         seconds = min(seconds, int(0.7 * shutil.disk_usage(tempfile.gettempdir()).free / (frame_bytes * exports)))
     return None if seconds < 2 else min(wanted, seconds)
@@ -887,7 +909,7 @@ def run_pytest(check: Check, env: dict, args, run_dir: Path) -> None:
     junit = run_dir / "junit" / f"{check.id}.xml"
     cmd = [args.python, "-m", "pytest", *[f"tests/test_{n}.py" for n in check.files], "-q", "-rs", "-p",
            "no:cacheprovider", f"--junitxml={junit}"]
-    done = execute(cmd, clean_env(check.env), check.timeout, run_dir / "logs" / f"{check.id}.out.log",
+    done = execute(cmd, suite_env(check.env), check.timeout, run_dir / "logs" / f"{check.id}.out.log",
                    run_dir / "logs" / f"{check.id}.err.log")
     cases = {"passed": 0, "failed": [], "skipped": 0, "errors": []}
     try:
@@ -1216,6 +1238,10 @@ def coverage(checks: list, env: dict, expected: list, quick: bool) -> dict:
             row["note"] = "; ".join(notes)
             row["status"] = row_status(row, None, env)
             rows.append(row)
+        for entry in table:                 # a row the runner knows and the document lacks: never silently dropped
+            if not any(entry[0] in line for line in lines):
+                rows.append({"row": f"not in docs/{DOC.name}: {entry[0]}", "status": BLOCKED, "checks": [],
+                             "note": "the document has no such row (an old or different copy of it?)"})
         out[key] = rows
     out["known_issues"] = []
     for name, patterns, note in KNOWN_ISSUES:
@@ -1589,6 +1615,10 @@ def main(argv=None) -> int:
             f"CUDA {env.get('cuda_devices')}, {env.get('shm_backend')}, camera "
             f"{(cam.get('model') or cam.get('backend')) if cam.get('ok') else 'none (' + str(cam.get('error'))[:100] + ')'}")
         say(f"  profile: {profile_of(env, args.quick)}" + (" (Jetson detected)" if env.get("jetson") else ""))
+        text = read(DOC)
+        lacking = sum(entry[0] not in text for table in (COVERAGE_81, COVERAGE_82) for entry in table)
+        if lacking:
+            say(f"  WARNING: docs/{DOC.name} lacks {lacking} rows the runner knows: an old copy? Section 8 stays BLOCKED")
         if "pytest" in env.get("missing", []):
             say("  pytest is not installed for this interpreter: the test files are BLOCKED")
         if cam.get("ok") and not args.list:

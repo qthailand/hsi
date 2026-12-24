@@ -1,5 +1,6 @@
 """One-shot snapshot ownership, delivery and post-orientation placement."""
 import importlib.util
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
@@ -33,10 +34,16 @@ def test_one_copy_only_on_request(app,tmp_path):
     np.testing.assert_array_equal(packet.image,before)
     assert not packet.image.flags.writeable
 
+def pump(app,condition,seconds=5.0):
+    """A queued call need not be delivered by one processEvents()."""
+    end=time.monotonic()+seconds
+    while not condition() and time.monotonic()<end:
+        app.processEvents();time.sleep(0.005)
+
 def test_exchange_routes_and_timeout(app):
     hub=FrameExchange();requests=[];errors=[]
     hub.capture_requested.connect(requests.append);hub.failed.connect(lambda i,m:errors.append((i,m)))
-    token=hub.request();app.processEvents();assert requests==[token]
+    token=hub.request();pump(app,lambda:requests);assert requests==[token]
     with pytest.raises(RuntimeError):hub.request()
     hub._on_timeout();assert errors[0][0]==token
     token2=hub.request();assert token2!=token

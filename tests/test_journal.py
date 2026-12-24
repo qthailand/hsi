@@ -739,8 +739,8 @@ KILL_FLAVOURS = {
     "free": (60000, None, (4000, 30000)),
     # the writer idles inside its critical section: the kill mostly lands while it holds the lock
     "in_lock": (3000, {"points": ["publish:locked"], "seconds": 0.002}, (100, 600)),
-    # the writer idles between a row's values and its check word: the kill leaves half-written rows
-    "partial_row": (3000, {"points": ["stage:values"], "seconds": 0.002}, (100, 600)),
+    # the writer ends itself between a row's values and its check word: a kill from outside lands there only by luck
+    "partial_row": (3000, None, (100, 600)),
 }
 
 
@@ -750,8 +750,12 @@ def test_writer_killed_at_random_instants_always_leaves_a_valid_prefix(flavour):
     rng = random.Random(20261218 + len(flavour))
     holding = partial = killed = 0
     for attempt in range(6):
-        result = js.run_scenario(count=count, kill_at_rows=rng.randint(low, high), kill_jitter=rng.uniform(0, 0.006),
-                                 stale_after=0.3, timeout=120, frame_kb=2, seed=attempt, slow=slow)
+        row, jitter = rng.randint(low, high), rng.uniform(0, 0.006)
+        if flavour == "partial_row":
+            how = {"fault": {"point": "stage:values", "row": row}}
+        else:
+            how = {"kill_at_rows": row, "kill_jitter": jitter, "slow": slow}
+        result = js.run_scenario(count=count, stale_after=0.3, timeout=120, frame_kb=2, seed=attempt, **how)
         assert "error" not in result["writer"], result["writer"]
         reader = result["readers"][0]
         assert reader["errors"] == [], (attempt, reader["errors"])
@@ -768,7 +772,7 @@ def test_writer_killed_at_random_instants_always_leaves_a_valid_prefix(flavour):
     if flavour == "in_lock":
         assert holding >= 1, "no kill landed inside the critical section"
     if flavour == "partial_row":
-        assert partial >= 1, "no kill left a half-written row behind"
+        assert partial == killed, "every writer ended with a half-written row"
 
 
 def test_a_hung_writer_holding_the_lock_is_busy_not_dead():

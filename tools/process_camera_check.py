@@ -62,7 +62,17 @@ def step(name):
 
 
 def children():
-    return [p for p in psutil.Process().children(recursive=True) if p.is_running() and p.status() != psutil.STATUS_ZOMBIE]
+    """Live descendants. Not multiprocessing's resource tracker: on Linux it starts with the first spawned process and
+    lives as long as this one."""
+    found = []
+    for p in psutil.Process().children(recursive=True):
+        try:
+            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE \
+                    and not any("multiprocessing.resource_tracker" in a for a in p.cmdline()):
+                found.append(p)
+        except psutil.NoSuchProcess:
+            pass
+    return found
 
 
 class Rig:

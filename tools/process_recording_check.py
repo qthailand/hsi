@@ -75,7 +75,17 @@ def step(name):
 
 
 def children():
-    return [p for p in psutil.Process().children(recursive=True) if p.is_running() and p.status() != psutil.STATUS_ZOMBIE]
+    """Live descendants. Not multiprocessing's resource tracker: on Linux it starts with the first spawned process and
+    lives as long as this one."""
+    found = []
+    for p in psutil.Process().children(recursive=True):
+        try:
+            if p.is_running() and p.status() != psutil.STATUS_ZOMBIE \
+                    and not any("multiprocessing.resource_tracker" in a for a in p.cmdline()):
+                found.append(p)
+        except psutil.NoSuchProcess:
+            pass
+    return found
 
 
 def main():
@@ -142,8 +152,10 @@ def main():
         c.start_dark_capture()
         assert pump(lambda: not c.dark_lib.is_collecting, 120), "dark capture did not end"
         leak = (getattr(c.dark_lib, "last_capture", None) or {}).get("light_leak")
-        assert c.dark_reference is not None, \
-            "no dark reference" + (": light reaches the sensor - cap the lens and run again" if leak else "")
+        # a refused capture loads the stored dark again, so "there is a dark" alone says nothing about this capture
+        saved = (getattr(c.dark_lib, "last_capture", None) or {}).get("saved")
+        assert saved and c.dark_reference is not None, \
+            "the new dark was not saved" + (": light reaches the sensor - cap the lens and run again" if leak else "")
         return f"{c.dark_reference['n_frames']} frames, mean {float(np.mean(c.dark_reference['mean'])):.1f}"
     dark()
 
@@ -289,7 +301,10 @@ def main():
             assert pump(lambda: c.state == c.SCANNING and c.preview_thread.recorded_count() > 50, 120), "scan not running"
             pid = c.preview_thread.process.pid
             c.preview_thread.process.kill()
-            assert pump(lambda: win._pending_cube is not None, 60), "no cube after the death"
+            # the cube is there before the dead process's "finished" has been handled: a reconnect in between would
+            # be ended by it
+            assert pump(lambda: win._pending_cube is not None and c.state == c.ERROR, 60), \
+                f"no cube after the death, or no error state ({c.state})"
             cube = win._pending_cube
             assert c._scan_incomplete and "lost" in c._scan_incomplete, c._scan_incomplete
             assert float(np.asarray(cube[:, 0, :]).mean()) >= 0.0 and cube.shape[1] > 20

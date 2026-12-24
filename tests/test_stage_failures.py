@@ -8,6 +8,7 @@ import importlib
 import logging
 import sys
 import threading
+import time
 import types
 from PyQt5.QtWidgets import QApplication
 import pytest
@@ -79,7 +80,9 @@ def test_failure_in_real_qthread():
     worker.error.connect(errors.append)
     worker.start()
     assert worker.wait(1000)
-    app.processEvents()
+    end=time.monotonic()+5.0
+    while not errors and time.monotonic()<end:          # the queued signal need not arrive in one processEvents()
+        app.processEvents();time.sleep(0.005)
     assert worker.failed and errors==['No stage detected']
     assert worker._stage_ref is None and stage.calls[-1]=='close'
 

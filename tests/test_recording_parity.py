@@ -138,7 +138,10 @@ def test_the_binned_cube_of_both_modes_is_the_same_cube(runs):
     t, p = runs["thread"], runs["process"]
     assert t.shape[0][0] == p.shape[0][0] and t.shape[0][2] == p.shape[0][2]            # (the number of lines differs by a frame)
     assert t.shape[1] == p.shape[1] and t.shape[2][1:] == p.shape[2][1:] and t.shape[3] == p.shape[3]
-    assert abs(t.shape[0][1] - p.shape[0][1]) <= 3
+    # about the 2 s of the scan each: the synthetic camera has no clock, so a late stop or a catch-up burst adds lines
+    for r in (t, p):
+        assert 160 <= r.shape[0][1] <= 260, (r.mode, r.shape[0])
+        assert r.shape[0][1] == r.shape[2][0], (r.mode, r.shape)           # one cube line per raw frame: none dropped
     assert aligned(t.cube_lines, p.cube_lines) != -1
 
 

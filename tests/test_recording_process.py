@@ -136,8 +136,8 @@ def test_raw_frames_follow_the_kept_rows_when_the_trim_drops_leading_frames():
 def test_waiting_for_a_preparation_ends_with_its_answer_or_the_timeout():
     from modules.acquisition.recording_proxy import ProcessMemoryPreparation
     prep = ProcessMemoryPreparation(_client(), plan=None)
-    t0 = time.perf_counter()
-    assert prep.wait(0.2) is False and time.perf_counter() - t0 >= 0.19
+    t0 = time.monotonic()                        # the clock wait() counts with: another one can read 16 ms short on Windows
+    assert prep.wait(0.2) is False and time.monotonic() - t0 >= 0.2
     prep.done = True
     assert prep.wait(5.0) is True
 
@@ -271,7 +271,8 @@ def test_take_boundaries_leave_nothing_behind(proxy):
     assert frames == []
     del storage, live, frames
     # armed and disarmed at once, then taken
-    storage, live, frames, saturation, counts, raw = record(proxy, 0.0)
+    # (room for a few frames: with none, a frame that arrives between the arm and its answer has the arm refused)
+    storage, live, frames, saturation, counts, raw = record(proxy, 0.0, reserve=40)
     assert len(frames) <= 3
     del storage, live, frames, saturation, counts, raw
     # a second take of the same scan, and a take with nothing prepared at all
@@ -308,6 +309,9 @@ def test_a_lost_final_acknowledge_is_cleaned_up_by_the_next_scan(proxy):
 
 # ── ScanController: thread and process modes side by side ────────────
 
+BANDS = 233                                     # of the configuration make_controller pins
+
+
 def make_controller(monkeypatch, mode, seconds=2.5, raw=False, camera_args=None):
     monkeypatch.setenv("HSI_ACQUISITION_MODE", mode)
     for name in ("critical", "warning", "information", "question"):
@@ -319,6 +323,11 @@ def make_controller(monkeypatch, mode, seconds=2.5, raw=False, camera_args=None)
     cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")      # never the user's profile folders
     cfg.stage_type = "free"                                                   # no stage: records for a few seconds
     cfg.record_storage = "preallocated"
+    # the band count and the data depend on these: pinned, so that the machine's own camera and calibration cannot
+    # change a result (804 px at bin 2 with this m / c and 2 nm: BANDS bands)
+    cfg.m, cfg.c, cfg._wavelength_profile = 0.2903, 399.791, None
+    cfg.resolution, cfg.resolution_source, cfg.wavelength_range_nm = 2, "config", {}
+    cfg.default_bin, cfg.raw_inverted, cfg.saturation_tracking = 2, True, True
     args = dict(ARGS, **(camera_args or {}))
     if mode == "process":
         cfg._process_backend = {"kind": "synthetic", "args": args}
@@ -370,7 +379,7 @@ def scanned(monkeypatch, mode):
 def test_a_scan_gives_the_same_result_in_both_modes(scanned):
     mode, c, win = scanned
     cube, sp = win._pending_cube, win._pending_spectrogram
-    assert cube.shape[0] == 552 and cube.shape[2] == 237 and 200 < cube.shape[1] < 300
+    assert cube.shape[0] == 552 and cube.shape[2] == BANDS and 200 < cube.shape[1] < 300
     assert sp is not None and tuple(sp.shape) == (cube.shape[1], 552, 804) and sp.dtype == np.uint16
     values = [int(sp[i][0, 0]) for i in range(len(sp))]
     assert all(b - a == 1 for a, b in zip(values, values[1:]))
@@ -412,7 +421,7 @@ def test_the_scan_exports_to_hdf5_and_envi_bip(scanned, tmp_path):
     HypercubeWriter(save_path=bip, config=dict(c._raw_metadata), hypercube=np.transpose(cube, (2, 0, 1)),
                     linear_spectrum=np.asarray(win._pending_wavelengths, float), camera_bin=2).run()
     header = parse_envi_header(bip)
-    assert (int(header["samples"]), int(header["lines"]), int(header["bands"])) == (cube.shape[1], 552, 237)
+    assert (int(header["samples"]), int(header["lines"]), int(header["bands"])) == (cube.shape[1], 552, BANDS)
     assert header["interleave"].upper() == "BIP"
     assert os.path.getsize(bip) == cube.size * cube.itemsize
 
@@ -527,13 +536,14 @@ def test_the_scan_is_kept_when_the_process_dies_and_a_new_scan_works_after_recon
         assert pump(lambda: c.state == c.SCANNING and c.preview_thread.recorded_count() > 100, 90)
         pid = c.preview_thread.process.pid
         c.preview_thread.process.kill()
-        assert pump(lambda: win._pending_cube is not None, 30)
+        # the cube is there before the dead process's "finished" has been handled
+        assert pump(lambda: win._pending_cube is not None and c.state == c.ERROR, 30), c.state
         cube = win._pending_cube
         assert cube.shape[1] > 100                                 # what was published before the death is readable
         assert "acquisition process was lost" in c._scan_incomplete
         assert c._raw_metadata.get("scan_incomplete")
         assert c.state == c.ERROR
-        assert cube[:, 0, :].shape == (552, 237) and float(cube[:, -1, :].mean()) > float(cube[:, 0, :].mean())
+        assert cube[:, 0, :].shape == (552, BANDS) and float(cube[:, -1, :].mean()) > float(cube[:, 0, :].mean())
 
         c.reconnect_camera()
         assert c.state == c.PREVIEW and c.preview_thread.process.pid != pid
