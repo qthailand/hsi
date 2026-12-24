@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import ipc, sink_codec
+from . import diagnostics, ipc, sink_codec
 from .blob_pool import BlobError, BlobPoolFull, BlobReceiver, BlobSender
 from .camera_status import CAMERA_READINGS, describe_backend, fit, status_of
 from .display_ring import OVERSIZE, PUBLISHED, DisplayRingWriter, GenerationMismatch
@@ -66,6 +66,19 @@ from .shared_blocks import BlockHandle, SharedBlockAllocator, attach_block
 logger = logging.getLogger(__name__)
 
 STOP_TIMEOUT_S = 8.0           # a worker that has not ended this long after "stop" is reported as stuck (< the GUI's shutdown wait)
+
+# diagnostics (the files of modules.acquisition.diagnostics; the supervisor gives up on a heartbeat older than 3 s)
+STALL_DUMP_S = 1.5             # no beat for this long: every thread's stack goes to the crash file
+HEARTBEAT_LATE_S = 1.0         # a beat this late is logged, with the last command
+SLOW_COMMAND_S = 0.5           # a command that took this long is logged
+_FREQUENT_COMMANDS = (ipc.PING, ipc.BLOB_ACK, ipc.DISPLAY_ATTACH, ipc.REC_ACK, ipc.REC_RELEASE)
+
+
+def _describe_command(message: Message) -> str:
+    """A command for the log: its type, and its call and arguments when it has them."""
+    parts = [str(message.type)]
+    parts += [str(message.data[key]) for key in ("name", "args") if key in message.data]
+    return " ".join(parts)[:200]
 
 
 @dataclass(frozen=True)
@@ -231,6 +244,8 @@ class AcquisitionHost:
         self._ring_failures = 0
         self._t0 = time.perf_counter()
         self._seq = 0
+        self._beat_sent = 0.0
+        self._last_command = None
         self._backend = None
         self._descriptor: dict | None = None
         self._engine = None
@@ -280,6 +295,12 @@ class AcquisitionHost:
         self.emit(Message(ipc.ERROR, {"kind": kind, "message": message[:1500], "fatal": bool(fatal)}), force=fatal)
 
     def _heartbeat(self) -> None:
+        now = time.perf_counter()
+        if self._beat_sent and now - self._beat_sent > HEARTBEAT_LATE_S:
+            logger.warning("heartbeat %.2f s after the one before (last command: %s)", now - self._beat_sent,
+                           self._last_command)
+        self._beat_sent = now
+        diagnostics.arm_stall_dump(STALL_DUMP_S)
         self._seq += 1
         self._blobs.expire()
         data = {"seq": self._seq, "t_ns": time.perf_counter_ns(), "state": self._state,
@@ -360,16 +381,24 @@ class AcquisitionHost:
 
     def _close_resources(self) -> None:
         """At the end: the ring, the blobs and the names still in the namespace; flush the outbox last."""
+        # each step is logged: a crash while closing then says how far it got
+        logger.info("closing: display ring")
         with self._ring_lock:
             ring, self._ring = self._ring, None
         if ring is not None:
             ring.close()
+        logger.info("closing: recording storage")
         self._recording.close()
         self._blobs.close()
         if not self._worker_alive():
+            logger.info("closing: camera")
             self._release_camera()                # connected but never started, or stopped: close it here
+        else:
+            logger.warning("closing: the engine worker is still running; the camera is not closed here")
+        logger.info("closing: shared names and events")
         self._allocator.unlink_all()
         self.outbox.close(1.0)
+        logger.info("closing: done")
 
     # ── engine ───────────────────────────────────────────────
 
@@ -739,11 +768,17 @@ class AcquisitionHost:
                 try:
                     if self.commands.poll(0.05):
                         message = self.commands.recv()
+                        self._last_command = _describe_command(message)
+                        if message.type not in _FREQUENT_COMMANDS:
+                            logger.info("command %s", self._last_command)
+                        began = time.perf_counter()
                         try:
                             self._handle(message)
                         except Exception as exc:                          # a bad command must not take the host down
                             logger.exception("command %s failed", message.type)
                             self.reply(message, ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
+                        if time.perf_counter() - began > SLOW_COMMAND_S:
+                            logger.warning("command %s took %.2f s", self._last_command, time.perf_counter() - began)
                 except ChannelClosed:                                     # the GUI is gone: stop, close the camera, leave
                     self._begin_shutdown()
                     self.commands = _Closed()
@@ -782,6 +817,7 @@ def run_host(commands_connection, events_connection, spec: HostSpec, display_loc
              recording_lock: PublicationLock | None = None) -> None:
     """``multiprocessing`` target: serve until shutdown, then end the process (a stuck worker cannot keep it alive)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    diagnostics.install("acquisition")
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)        # Ctrl-C in the GUI's console is the GUI's: we end by pipe EOF
     except (ValueError, OSError):
@@ -794,6 +830,8 @@ def run_host(commands_connection, events_connection, spec: HostSpec, display_loc
     except BaseException:
         logger.exception("the acquisition host failed")
     finally:
+        logger.info("the acquisition process ends with code %s", code)
+        diagnostics.disarm_stall_dump()
         logging.shutdown()
         sys.stdout.flush()
         sys.stderr.flush()

@@ -31,7 +31,7 @@ import multiprocessing
 import threading
 import time
 
-from . import ipc, sink_codec
+from . import diagnostics, ipc, sink_codec
 from .blob_pool import BlobError, BlobPoolFull, BlobReceiver, BlobSender
 from .display_ring import DisplayRingReader, GenerationMismatch, RingError, WriterGone, create_reader_state
 from .host import HostSpec, run_host
@@ -108,6 +108,7 @@ class AcquisitionProcess:
         self.last_heartbeat: dict = {}
         self.heartbeats = 0
         self._beat_at = 0.0
+        self._late_warned = False
         self.exitcode: int | None = None
 
     # ── life ─────────────────────────────────────────────────
@@ -145,6 +146,7 @@ class AcquisitionProcess:
         """
         if self.state != "created":
             raise RuntimeError(f"already {self.state}")
+        diagnostics.install("supervisor")           # a tool that supervises; nothing without HSI_LOG_DIR, or in the GUI
         try:        # a spec that cannot be pickled must fail HERE: a failure inside Process.start() leaves a half-built Popen
             from multiprocessing.reduction import ForkingPickler          # whose finalizer later closes a handle number
             ForkingPickler.dumps(self.spec)                               # that may by then belong to someone else
@@ -374,12 +376,15 @@ class AcquisitionProcess:
         self._process.join(max(0.0, deadline - time.perf_counter()) if graceful else 0.0)
         if self._process.is_alive():
             logger.warning("acquisition process did not end in %.1f s: terminating", timeout)
+            diagnostics.ask_for_stacks(self._process.pid)
             self._process.terminate()
             self._process.join(3.0)
             if self._process.is_alive():
                 self._process.kill()
                 self._process.join(3.0)
         self.exitcode = self._process.exitcode
+        if graceful and self.exitcode not in (0, None):
+            logger.error("acquisition process ended with exit code %s while shutting down", self.exitcode)
         self._closing = True
         self._finished.wait(3.0)
         self._release_display()
@@ -409,6 +414,10 @@ class AcquisitionProcess:
             slot[0].set()
         self._ready.set()
         if terminate and self._process is not None and self._process.is_alive():
+            beat = {key: self.last_heartbeat.get(key) for key in ("seq", "state", "frames", "uptime_s", "outbox")}
+            logger.error("last heartbeat %.1f s ago: %s", self.heartbeat_age_s, beat)
+            diagnostics.dump_threads(f"acquisition process: {reason}")      # this side's threads ...
+            diagnostics.ask_for_stacks(self._process.pid)                   # ... and the hung child's, before it ends
             self._process.terminate()
             self._process.join(2.0)
             if self._process.is_alive():
@@ -559,7 +568,9 @@ class AcquisitionProcess:
 
     def _pump(self) -> None:
         try:
+            passed = time.perf_counter()
             while True:
+                lag, passed = time.perf_counter() - passed, time.perf_counter()     # this side stalled, if long
                 try:
                     if self._events.poll(0.1):
                         try:
@@ -592,8 +603,18 @@ class AcquisitionProcess:
                     if not self._closing:
                         self._declare_dead(f"the process ended unexpectedly (exit code {code})")
                     return
+                if self.state == "ready" and not self._closing:
+                    late = self.heartbeat_age_s > self.heartbeat_timeout / 2
+                    if late and not self._late_warned:
+                        logger.warning("no heartbeat from the acquisition process for %.1f s", self.heartbeat_age_s)
+                    self._late_warned = late
                 if (self.state == "ready" and not self._closing
                         and self.heartbeat_age_s > self.heartbeat_timeout):
+                    try:                        # which side stalled: unread events mean this one was behind
+                        unread = self._events.poll(0)
+                    except (ChannelClosed, OSError):
+                        unread = None
+                    logger.error("heartbeat overdue: unread events waiting %s, this reader's last pass took %.1f s", unread, lag)
                     self._declare_dead(f"no heartbeat for {self.heartbeat_age_s:.1f} s", terminate=True)
                     return
         finally:

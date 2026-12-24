@@ -9,6 +9,9 @@ the main window, then closes the main window. The parent records, per run: the e
 as 3221225477 / 0xC0000005 on Windows, a signal on Linux), the time from the close to the exit, the stderr text that
 mentions Qt/QThread/Timers, and every process that outlived the child (the acquisition process must not). Settings are
 not saved (``persist_settings=False``). Exit code 0 only when every run exited 0 without leftovers.
+
+Each run's application and acquisition process write their diagnostics (modules/acquisition/diagnostics.py) to a folder
+of its own under ``HSI_LOG_DIR`` (default ``logs/shutdown_check/<time>``); a native crash recorded there fails the run.
 """
 from __future__ import annotations
 
@@ -23,11 +26,15 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
+STARTED = time.strftime("%Y%m%d-%H%M%S")
+STACKS_ASKED = "--- the supervisor asks for this process's stacks before ending it"      # diagnostics.STACKS_ASKED
 
 
 def child(args) -> int:
     """The application, with a driver that closes it."""
     import hsi_app
+    from modules.acquisition import diagnostics
+    diagnostics.install("gui")                  # as hsi_app.main does; the folder comes from the parent
     from PyQt5.QtCore import QTimer
     from PyQt5.QtWidgets import QApplication, QMessageBox
     from modules.compute_runtime import initialize_compute
@@ -36,13 +43,20 @@ def child(args) -> int:
     app = QApplication(sys.argv)
     for name in ("critical", "warning", "information", "question"):
         setattr(QMessageBox, name, staticmethod(lambda *a, **k: QMessageBox.Yes))
-    from windows.main_window import MainWindow
+    import windows.main_window as main_window_module
 
-    main_win = MainWindow(persist_settings=False)
-    if args.synthetic:                          # the config the window loaded; Scan reads it again on first open only
-        main_win.config.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")
-        main_win.config._process_backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True,
-                                                                          "rows": 552, "columns": 1608}}
+    if args.synthetic:
+        # at the load, not on the window afterwards: the window opens Scan (and its camera) while it is built
+        load, profiles = main_window_module.load_app_config, tempfile.mkdtemp(prefix="hsi_profiles_")
+
+        def synthetic_config():
+            config = load()
+            config.camera_profile_folder = profiles
+            config._process_backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True,
+                                                                      "rows": 552, "columns": 1608}}
+            return config
+        main_window_module.load_app_config = synthetic_config
+    main_win = main_window_module.MainWindow(persist_settings=False)
     main_win.resize(1400, 900)
     main_win.show()
     state = {"t_close": None}
@@ -88,6 +102,9 @@ def run_once(mode, args, png=None):
     if png:
         cmd += ["--png", png]
     import psutil
+    base = os.environ.get("HSI_LOG_DIR") or os.path.join(ROOT, "logs", "shutdown_check", STARTED)
+    os.makedirs(base, exist_ok=True)
+    log_dir = env["HSI_LOG_DIR"] = tempfile.mkdtemp(prefix=f"{mode}_", dir=base)
     t0 = time.perf_counter()
     proc = subprocess.Popen(cmd, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     seen = {}
@@ -109,12 +126,28 @@ def run_once(mode, args, png=None):
     total = time.perf_counter() - t0
     survivors = [pid for pid, c in seen.items() if psutil.pid_exists(pid) and _alive(c)]
     text = "".join(out_lines)
-    noise = [ln for ln in text.splitlines() if any(k in ln for k in ("QThread", "Timers cannot", "Destroyed while", "access violation", "Fatal"))]
+    noise = [ln for ln in text.splitlines() if any(k in ln for k in ("QThread", "Timers cannot", "Destroyed while", "access violation", "Fatal",
+                                                                    "ended with exit code", "did not end in"))]
+    dumps = dump_text(log_dir)                  # faulthandler writes there now, not to stderr
+    noise += [ln for ln in dumps.splitlines() if "access violation" in ln or "Fatal Python error" in ln]
     quit_line = next((ln for ln in text.splitlines() if ln.startswith("CHILD quit")), "")
     frames = next((ln for ln in text.splitlines() if ln.startswith("CHILD frames")), "")
     return {"code": proc.returncode, "seconds": round(total, 1), "survivors": survivors, "noise": noise,
             "quit": quit_line, "frames": frames, "spawned": len(seen), "tail": text.splitlines()[-6:],
-            "crash": crash_report(text)}
+            "crash": crash_report(text + "\n" + dumps), "logs": log_dir}
+
+
+def dump_text(log_dir: str) -> str:
+    """What the crash files of a run say, each under its name (empty files are left out)."""
+    parts = []
+    for name in sorted(os.listdir(log_dir)):
+        if name.endswith(".crash.log"):
+            with open(os.path.join(log_dir, name), encoding="utf-8", errors="replace") as fh:
+                # what the supervisor's signal made it write is about ending it, not about a crash of its own
+                said = fh.read().split(STACKS_ASKED)[0]
+            if said:
+                parts.append(f"== {name}\n{said}")
+    return "\n".join(parts)
 
 
 def crash_report(text: str, lines: int = 80) -> list:
@@ -162,8 +195,10 @@ def main() -> int:
                   f"{r['quit']} spawned={r['spawned']} survivors={r['survivors']} noise={len(r['noise'])}", flush=True)
             for ln in r["noise"][:4]:
                 print("        ", ln)
-            for ln in r["crash"]:                     # a child process that crashed: the only copy of its stack
+            for ln in r["crash"]:                     # a child process that crashed: its stack
                 print("        |", ln)
+            if not ok:
+                print("        logs:", r["logs"])
             if r["code"] != 0:
                 print("        tail:", r["tail"])
     print(f"\n{'all runs clean' if not bad else str(bad) + ' run(s) NOT clean'}")

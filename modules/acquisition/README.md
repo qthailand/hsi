@@ -231,6 +231,21 @@ in a one-slot mailbox and the GUI thread emits `frame_ready` when it is ready fo
 rests at least as long as the frame took to handle and paint (`MAX_GUI_DUTY` = 0.5). A slow
 GUI therefore skips frames instead of queueing them, and native dialogs keep getting time. `ScanSession` and `CorrectionStatusDisplay` are GUI-thread only.
 
+## Diagnostics of a crash or a hang
+
+`modules/acquisition/diagnostics.py`. Only when `HSI_LOG_DIR` names a folder (the application uses
+`logs/`, the validation runner `validation_runs/<run>/app_logs/<check>/`), the GUI process and the
+acquisition process write two files each:
+
+- `<role>_<time>_<pid>.log`: the log records, including the commands the acquisition process was
+  given, the slow ones, late heartbeats and each step of closing;
+- `<role>_<time>_<pid>.crash.log`: empty unless something went wrong. It holds every thread's Python
+  stack after a native crash, when the command loop sent no heartbeat for 1.5 s (again every 1.5 s,
+  at most five times), and, on Linux, when the supervisor gives up on the process.
+
+A crash inside a vendor or Qt library shows the Python line that was running, not the C stack. The
+watchdog is a Python thread: it cannot write while native code holds the interpreter lock.
+
 ## Tests
 
 ```

@@ -13,3 +13,5 @@ docs/
 images/
 # output of tools/phase2_validate.py
 validation_runs/
+# crash and stall diagnostics of the application (modules/acquisition/diagnostics.py)
+logs/

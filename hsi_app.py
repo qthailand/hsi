@@ -148,6 +148,10 @@ def apply_app_icon(app, path: Path = APP_ICON) -> bool:
 
 def main():
     install_excepthook()
+    # logs/ keeps what a crash or a hang leaves behind (this process and the acquisition process, which inherits the name)
+    from modules.acquisition import diagnostics
+    os.environ.setdefault(diagnostics.ENV, str(Path(__file__).resolve().parent / "logs"))
+    diagnostics.install("gui")
     from modules.compute_runtime import initialize_compute
     initialize_compute()
     _init_pyqtgraph_theme()
@@ -171,7 +175,9 @@ def main():
     main_win.resize(1400, 900)
     main_win.show()
 
-    sys.exit(app.exec_())
+    code = app.exec_()
+    logger.info("event loop ended with %s; closing down", code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

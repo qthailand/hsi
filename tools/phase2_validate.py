@@ -76,7 +76,7 @@ KNOWN_FAILURES = {
 }
 
 PHASE_2A = ["shm_backend", "shared_blocks", "block_ownership", "frame_store", "scan_journal", "journal"]
-PHASE_2B = ["process_prereqs", "ipc_messages", "acquisition_process", "acquisition_proxy", "blob_outbox", "display_ring",
+PHASE_2B = ["diagnostics", "process_prereqs", "ipc_messages", "acquisition_process", "acquisition_proxy", "blob_outbox", "display_ring",
             "display_process", "camera_process", "recording_process", "recording_parity"]
 REGRESSION = ["acquisition", "app_smoke", "basic_saturation_detection", "calibration_provenance", "camera_backends",
               "camera_profile", "correction_status", "crash_guards", "dark_light_leak", "dark_temperature",
@@ -605,11 +605,35 @@ def wait_interruptibly(proc, timeout: float) -> int:
                 raise
 
 
+STACKS_ASKED = "--- the supervisor asks for this process's stacks before ending it"    # diagnostics.STACKS_ASKED
+
+
+def app_log_dir(run_dir: Path, check_id: str) -> Path:
+    """Where the application's processes of one check write their diagnostics (modules/acquisition/diagnostics.py)."""
+    return run_dir / "app_logs" / check_id
+
+
+def stack_dumps(folder: Path) -> tuple:
+    """``(files that say something, a native crash among them)`` of the crash files under ``folder``."""
+    files, crashed = [], False
+    for path in sorted(folder.rglob("*.crash.log")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if text:
+            files.append(path.name)
+            own = text.split(STACKS_ASKED)[0]        # what follows was asked for by the supervisor while ending it
+            crashed = crashed or "Fatal Python error" in own or "access violation" in own
+    return files, crashed
+
+
 def execute(cmd: list, env: dict, timeout: float, out: Path, err: Path) -> dict:
     """Run one command to files; whatever it leaves behind is killed and reported."""
     before = shm_names()
     scratch = tempfile.mkdtemp(prefix="p2v_")               # short: AF_UNIX socket and Windows path limits
     env = dict(env, TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+    env.setdefault("HSI_LOG_DIR", str(app_log_dir(out.parent.parent, out.name.replace(".out.log", ""))))
     started = time.perf_counter()
     kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {"start_new_session": True}
     with open(out, "wb") as out_fh, open(err, "wb") as err_fh:
@@ -1673,6 +1697,14 @@ def main(argv=None) -> int:
                         if guard.failed:
                             check.status, check.result["known"] = FAIL, False
                             check.note = f"configuration not restored: {guard.failed}; {check.note}"
+                        # a native crash is named even under a PASS; a stall dump only where something failed
+                        files, crashed = stack_dumps(app_log_dir(run_dir, check.id))
+                        if crashed or (files and check.status == FAIL):
+                            check.result["stack_dumps"] = files
+                            what = "native crash recorded" if crashed else "stacks"
+                            check.note = f"{check.note}; {what} in app_logs/{check.id}".lstrip("; ")
+                        if check.status == FAIL and (run_dir / "logs" / f"{check.id}.crash.log").is_file():
+                            check.note = f"{check.note}; stacks in logs/{check.id}.crash.log".lstrip("; ")
                 known = " (known)" if check.result.get("known") else ""
                 took = f"{check.result['seconds']} s" if "seconds" in check.result else ""
                 say(f"{prefix} {check.status + known:<8} {check.id}  {took}  {check.note[:150]}")
