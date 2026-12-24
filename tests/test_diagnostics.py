@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -253,3 +254,34 @@ def test_the_runner_names_a_crash_even_when_the_check_passed(tmp_path):
     runner.execute([sys.executable, "-c", "import os; print(os.environ['HSI_LOG_DIR'])"], runner.clean_env({}), 60, out,
                    out.with_name("another.check.err.log"))
     assert Path(out.read_text().strip()) == runner.app_log_dir(tmp_path, "another.check")
+
+
+def test_a_slow_turn_of_the_acquisition_loop_says_where_the_time_went():
+    now, lines = [100.0], []
+    log = types.SimpleNamespace(warning=lambda text, *args: lines.append(text % args))
+    watch = diagnostics.SlowTurns(log, clock=lambda: now[0])
+
+    def turn(read_s=0.008, process_s=0.001, frame=True):
+        watch.turn()
+        watch.mark("pending")
+        now[0] += read_s
+        watch.mark("read")
+        if frame:
+            watch.got_frame()
+        now[0] += process_s
+        watch.mark("process")
+
+    turn()
+    turn(read_s=0.8)
+    assert lines == []                                  # reported at the top of the next turn
+    turn(read_s=0.2, frame=False)                       # a read that timed out: the camera is idle, not a pause
+    assert len(lines) == 1 and lines[0].startswith("slow frame: 801 ms (pending 0.0, read 800.0, process 1.0, rest 0.0)")
+    turn()
+    assert len(lines) == 1
+    turn(process_s=0.3)                                 # within a second of the last report: counted, not written
+    turn(frame=False)
+    now[0] += 2.0                                       # the second is over (inside a turn without a frame)
+    turn(process_s=0.3)
+    turn()
+    assert len(lines) == 2 and "process 300.0" in lines[1] and lines[1].endswith("1 more not shown")
+

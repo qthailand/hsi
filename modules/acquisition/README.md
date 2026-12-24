@@ -246,6 +246,10 @@ acquisition process write two files each:
 A crash inside a vendor or Qt library shows the Python line that was running, not the C stack. The
 watchdog is a Python thread: it cannot write while native code holds the interpreter lock.
 
+Frames lost while every stage time looks normal leave a `slow frame:` line, with or without `HSI_LOG_DIR`
+(`SlowTurns`): which step of the acquisition loop took the time, the thread's CPU time and, on Linux, its
+context switches and major page faults. At most one line a second.
+
 ## Tests
 
 ```

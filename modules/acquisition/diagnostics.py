@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import atexit
 import faulthandler
+import gc
 import logging
 import os
 import platform
@@ -30,6 +31,11 @@ import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+try:
+    import resource                 # Linux: what the scheduler did to a thread that was slow
+except ImportError:                 # Windows
+    resource = None
 
 ENV = "HSI_LOG_DIR"
 KEEP_PROCESSES = 30                 # per role: the files of older processes are removed
@@ -188,3 +194,67 @@ def ask_for_stacks(pid: int, wait_s: float = 0.3) -> bool:
         return False
     time.sleep(wait_s)
     return True
+
+
+SLOW_TURN_S = 0.05                  # a turn of the acquisition loop longer than this is reported (a frame takes 8 ms)
+
+
+class SlowTurns:
+    """Says where the time of a slow turn of the acquisition loop went (frames lost with every stage time normal).
+
+    Call :meth:`turn` at the top of the loop, :meth:`mark` after each step with the step's name and :meth:`got_frame`
+    once a frame was read. A turn that brought a frame and took over ``slow_s`` is logged, at most once a second: the
+    time of each step, the CPU time of the thread (far below the total: it was waiting, not computing) and, on Linux,
+    its context switches and major page faults; ``full gc`` counts Python's full collections meanwhile. Costs a few
+    microseconds a turn, and is always on: the pause it is after does not come twice on request.
+    """
+
+    def __init__(self, logger, slow_s: float = SLOW_TURN_S, clock=time.perf_counter):
+        self._logger, self._slow_s, self._clock = logger, slow_s, clock
+        self._marks: list = []
+        self._began = None
+        self._frame = False
+        self._said = 0.0
+        self._unsaid = 0
+
+    @staticmethod
+    def _usage():
+        collections = gc.get_stats()[-1]["collections"]
+        if resource is None or not hasattr(resource, "RUSAGE_THREAD"):
+            return time.thread_time(), None, collections
+        u = resource.getrusage(resource.RUSAGE_THREAD)
+        return time.thread_time(), (u.ru_nvcsw, u.ru_nivcsw, u.ru_majflt), collections
+
+    def turn(self) -> None:
+        now = self._clock()
+        usage = self._usage()
+        if self._began is not None and self._frame and now - self._began > self._slow_s:
+            self._report(now, usage)
+        self._began, self._at_begin, self._frame = now, usage, False
+        self._marks.clear()
+
+    def mark(self, step: str) -> None:
+        self._marks.append((step, self._clock()))
+
+    def got_frame(self) -> None:
+        self._frame = True
+
+    def _report(self, now: float, usage) -> None:
+        if now - self._said < 1.0:
+            self._unsaid += 1
+            return
+        previous, steps = self._began, []
+        for step, at in self._marks + [("rest", now)]:
+            steps.append("%s %.1f" % (step, (at - previous) * 1000.0))
+            previous = at
+        cpu, switches, collections = usage
+        cpu0, switches0, collections0 = self._at_begin
+        extra = ""
+        if switches is not None and switches0 is not None:
+            voluntary, forced, faults = (b - a for a, b in zip(switches0, switches))
+            extra = "; switches voluntary %d forced %d; major faults %d" % (voluntary, forced, faults)
+        self._logger.warning("slow frame: %.0f ms (%s); cpu %.0f ms; full gc %d%s; %d more not shown",
+                             (now - self._began) * 1000.0, ", ".join(steps), (cpu - cpu0) * 1000.0,
+                             collections - collections0, extra, self._unsaid)
+        self._said, self._unsaid = now, 0
+

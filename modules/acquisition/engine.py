@@ -86,7 +86,7 @@ from modules.spectral_processing import LambdaBinner
 from modules.saturation_mask import scan_summary
 from modules.saturation_profile import ProfileLevelSource
 
-from . import memory_guard
+from . import diagnostics, memory_guard
 from .frame_store import format_memory_report
 from .profiler import StageProfiler
 from .recorder import ScanRecorder
@@ -1736,10 +1736,12 @@ class AcquisitionEngine:
         self._select_wavelength_bin()
         self._select_resolution()
 
+        watch = diagnostics.SlowTurns(logger)          # where a pause that costs frames went
         try:
             while self._alive:
                 if self._stop_event.is_set():
                     break
+                watch.turn()
 
                 self._apply_pending_params_if_needed()
                 self._apply_pending_target_temperature()
@@ -1754,6 +1756,7 @@ class AcquisitionEngine:
                     dark_capture = self._dark_capture_mode
 
                 # Time raw acquisition separately from dark/hot-pixel kernels.
+                watch.mark("pending")
                 try:
                     frame = self._read_camera_frame(prof, dark_capture)
                 except Exception as e:
@@ -1765,6 +1768,8 @@ class AcquisitionEngine:
 
                 if frame is None:
                     continue
+                watch.mark("read")
+                watch.got_frame()
                 read_done = time.perf_counter()
                 self._frame_shape = frame.shape
                 # basic detection: every acquired raw frame, before any correction (counts only)
@@ -1844,6 +1849,8 @@ class AcquisitionEngine:
                     if tracker is not None:
                         tracker.note_frame((time.perf_counter() - read_done) * 1000.0, bool(recorded))
 
+                watch.mark("process")
+
                 # sharpness
                 now = time.monotonic()
                 if now - last_sharpness_time > SHARPNESS_INTERVAL:
@@ -1862,7 +1869,9 @@ class AcquisitionEngine:
                 # throttle
                 if now - self._last_emit_time < MIN_FRAME_INTERVAL:
                     self._skipped += 1
+                    watch.mark("sharpness")
                     prof.tick()
+                    watch.mark("profile log")
                     continue
                 self._last_emit_time = now
 
@@ -1871,7 +1880,9 @@ class AcquisitionEngine:
                     self.sink.frame(emit_frame, fps, now)
                 self._emitted += 1
                 frame_idx += 1
+                watch.mark("sharpness+emit")
                 prof.tick()
+                watch.mark("profile log")
 
         except Exception as exc:
             logger.exception("Acquisition loop failed")
