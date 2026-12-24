@@ -619,6 +619,7 @@ def test_the_status_bar_shows_the_temperature_with_a_thermometer_icon():
     host.mdi.setActiveSubWindow(host.mdi.addSubWindow(QWidget()))  # no temperature: hidden
     host._update_status_bar()
     assert host.temp_status.isHidden()
+    win.close()      # an MDI sub-window gets no close event from host.close(): its render thread stays up
     host.close()
 
 

@@ -167,6 +167,8 @@ class CubeRenderWorker(QObject):
         self._thread = QThread()
         self.moveToThread(self._thread)
         self._thread.started.connect(self._on_thread_started)
+        # emitted by the ending thread itself, so a direct connection runs on the thread that owns the timer
+        self._thread.finished.connect(self._on_thread_finished, Qt.DirectConnection)
         self._thread.start()
 
     def _on_thread_started(self):
@@ -176,10 +178,16 @@ class CubeRenderWorker(QObject):
         self._timer.start()
         logger.info("CubeRenderWorker started (%d fps)", CUBE_PREVIEW_FPS)
 
+    def _on_thread_finished(self):
+        """Stop the render timer before its thread is gone: destroying a running timer later, from the GUI thread,
+        is what Qt warns about ("Timers cannot be stopped from another thread")."""
+        if self._timer is not None:
+            self._timer.stop()
+
     def stop(self):
         """Stop the timer and the thread (waits up to 2 s); call before discarding the worker."""
-        # The timer lives in the worker thread: ending that thread's event loop stops it
-        # (calling QTimer.stop() from this thread would violate Qt's thread affinity).
+        # The timer lives in the worker thread and only that thread may stop it: _on_thread_finished does,
+        # as ending the event loop alone leaves it running.
         if self._thread is None:
             return                      # already stopped (or never started): idempotent
         self._thread.quit()

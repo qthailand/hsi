@@ -469,14 +469,15 @@ def test_every_registered_module_opens_inside_the_shell(main_window, tmp_path, m
     entries = [(label, callback) for integration in window.integrations for label, callback in integration.menu_entries()]
     labels = [label for label, _ in entries]
     assert labels == ['Open BSQ Generator', 'Open Smile Analysis', 'Load Smile Model',
-                      'Wavelength Calibration', 'FWHM / Spectral Resolution', 'Reference ROI Selection']
+                      'Wavelength Calibration', 'FWHM / Spectral Resolution', 'Reference ROI Selection',
+                      'Focus Map (bar target)', 'Keystone Check (cube)']
     before = len(window.mdi.subWindowList())
     for label, callback in entries:
         if label == 'Load Smile Model':       # opens a file dialog
             continue
         callback()
         app.processEvents()
-    assert len(window.mdi.subWindowList()) == before + 5
+    assert len(window.mdi.subWindowList()) == before + len(labels) - 1        # every entry but the file dialog
     # a wavelength profile applied through the shell reaches the live acquisition worker,
     # and once the worker accepts it, it is stored for the camera setting
     from modules.wavelength_calibration import fit_wavelength
