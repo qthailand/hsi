@@ -52,6 +52,15 @@ DEFAULT_LAMP_RESIDUAL = 0.01
 #: Smallest robust sigma of the stray test (fraction): noiseless scans would make every tiny
 #: difference a stray.
 _STRAY_FLOOR = 0.0025
+
+#: Pull of a scan's pieces towards one common level (:func:`_solve_levels`), in overlap rows, as a
+#: fraction of the slit rows (2 rows of 1000). It acts in full only while the free solve finds the
+#: pieces within :data:`_PIECE_SPREAD` of each other (RMS, natural log), and fades with the fourth
+#: power of the spread beyond it: left free, the levels of like pieces follow the target's texture
+#: and a third scan can make the profile worse than two; pulled together, pieces that really differ
+#: in height or tilt would be biased.
+_PIECE_STIFFNESS = 0.002
+_PIECE_SPREAD = 0.015
 #: Parts across the scan direction the joint search also judges on their own: a joint that crosses
 #: only part of the ROI (pieces laid side by side with staggered joints) is diluted in the mean
 #: over the whole row, and a 3 % threshold would miss it.
@@ -583,8 +592,9 @@ def _solve_levels(logf, valid, pieces, anchor):
 
     ``logf`` ``(scans, lines, bands)`` log response (NaN where unknown); ``valid`` ``(scans, lines)``
     rows to use; ``pieces`` per scan, the piece index of every row; ``anchor`` ``(scan, piece)``
-    held at level 0. Returns ``(t, offsets)``: ``t`` ``(lines, bands)`` the median of the levelled
-    scans (NaN where no scan is valid), ``offsets`` per scan ``(pieces, bands)``.
+    held at level 0. The pieces of one scan are pulled towards a common level by
+    :data:`_PIECE_STIFFNESS`. Returns ``(t, offsets)``: ``t`` ``(lines, bands)`` the median of the
+    levelled scans (NaN where no scan is valid), ``offsets`` per scan ``(pieces, bands)``.
     """
     scans, lines, bands = logf.shape
     base = np.cumsum([0] + [int(p.max()) + 1 for p in pieces])
@@ -601,10 +611,30 @@ def _solve_levels(logf, valid, pieces, anchor):
         normal[np.ix_(columns, columns)] += centred
         right[columns] += centred @ logf[s, r]
     fixed = int(base[anchor[0]] + anchor[1])
-    free = np.array([k for k in range(unknowns) if k != fixed and normal[k, k] > 0], dtype=int)
-    levels = np.zeros((unknowns, bands))
-    if free.size:
-        levels[free] = np.linalg.lstsq(normal[np.ix_(free, free)], right[free], rcond=None)[0]
+    measured = np.diag(normal) > 0                        # pieces some other scan overlaps
+
+    def levels_with(stiffness):
+        pulled = normal.copy()
+        for i in range(scans):
+            count = int(base[i + 1] - base[i])
+            pulled[base[i]:base[i + 1], base[i]:base[i + 1]] += stiffness * (np.eye(count) - 1.0 / count)
+        free = np.array([k for k in range(unknowns) if k != fixed and pulled[k, k] > 0], dtype=int)
+        found = np.zeros((unknowns, bands))
+        if free.size:
+            found[free] = np.linalg.lstsq(pulled[np.ix_(free, free)], right[free], rcond=None)[0]
+        return found
+
+    levels = levels_with(0.0)
+    broadband = np.median(levels, axis=1)
+    apart = []                                            # each piece about its scan's mean level
+    for i in range(scans):
+        own = broadband[base[i]:base[i + 1]][measured[base[i]:base[i + 1]]]
+        if own.size > 1:
+            apart.extend(own - own.mean())
+    if apart:
+        spread = float(np.sqrt(np.mean(np.square(apart))))
+        fade = min(1.0, (_PIECE_SPREAD / max(spread, 1e-12)) ** 4)
+        levels = levels_with(_PIECE_STIFFNESS * lines * fade)
     offsets = [levels[base[i]:base[i + 1]] for i in range(scans)]
     levelled = np.stack([logf[i] - offsets[i][pieces[i]] for i in range(scans)])
     with warnings.catch_warnings():
