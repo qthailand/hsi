@@ -113,6 +113,7 @@ def main():
         from modules.acquisition.synthetic_camera import SyntheticCamera
         synthetic = {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}
         cfg.camera_profile_folder = scratch("hsi_profiles_")
+        cfg._wavelength_profile = None      # the machine's calibration is of its own camera, not of the synthetic one
         if args.mode == "process":
             cfg._process_backend = {"kind": "synthetic", "args": synthetic}
         else:

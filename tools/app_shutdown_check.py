@@ -53,6 +53,7 @@ def child(args) -> int:
         def synthetic_config():
             config = load()
             config.camera_profile_folder = profiles
+            config._wavelength_profile = None      # the machine's calibration is of its own camera, not of the synthetic one
             config._process_backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True,
                                                                       "rows": 552, "columns": 1608}}
             return config

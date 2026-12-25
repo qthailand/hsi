@@ -61,6 +61,7 @@ def worker(args) -> int:
     synthetic_args = {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}
     if args.synthetic:
         cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")
+        cfg._wavelength_profile = None      # the machine's calibration is of its own camera, not of the synthetic one
         if args.mode == "process":
             cfg._process_backend = {"kind": "synthetic", "args": synthetic_args}
         else:

@@ -232,6 +232,8 @@ def run_controller(cfg, backend, png):
     from controllers.scan_controller import ScanController
     from windows.scan_window import ScanWindow
     cfg._process_backend = backend
+    if backend["kind"] == "synthetic":
+        cfg._wavelength_profile = None      # the machine's calibration is of its own camera, not of the synthetic one
     win = ScanWindow(cfg)
     holder = {}
 

@@ -56,6 +56,7 @@ def main(argv=None) -> int:
     cfg.record_storage = "preallocated"
     if args.synthetic:
         cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")
+        cfg._wavelength_profile = None      # the machine's calibration is of its own camera, not of the synthetic one
         cfg._process_backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}}
 
     def spin(seconds, until=None):

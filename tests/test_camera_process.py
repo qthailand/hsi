@@ -211,7 +211,8 @@ def test_the_readings_survive_a_stopped_engine_and_the_pending_flags_are_attribu
 def test_a_dark_reference_is_handed_over_through_a_blob(proxy):
     be = proxy.backend
     shape = (be.info.height, be.info.width)
-    be.set_dark_reference(np.full(shape, 7.0, np.float32), np.zeros(shape, bool))
+    be.set_dark_reference(np.full(shape, 7, np.uint16), np.zeros(shape, bool))     # the frames' dtype, as every stored dark
+    assert frames_flow(proxy)                                  # frames are corrected with it
     be.set_dark_enabled(False)
     assert pump(lambda: be.dark_enabled is False, 5)
     be.set_dark_enabled(True)
@@ -221,7 +222,7 @@ def test_a_dark_reference_is_handed_over_through_a_blob(proxy):
 
 def test_a_dark_of_the_wrong_shape_is_refused_not_applied(proxy):
     with pytest.raises(RuntimeError):
-        proxy.backend.set_dark_reference(np.zeros((3, 3), np.float32), None)
+        proxy.backend.set_dark_reference(np.zeros((3, 3), np.uint16), None)
     assert proxy.process.alive and frames_flow(proxy)
     assert not proxy.process._outgoing.counters().get("live", 0)          # the blob was released either way
 
@@ -352,6 +353,7 @@ def controller(monkeypatch):
     from config import load_app_config
     cfg = load_app_config()
     cfg.camera_profile_folder = tempfile.mkdtemp(prefix="hsi_profiles_")      # never the user's profile folders
+    cfg._wavelength_profile = None          # the machine's calibration is of its own camera: another frame shape is refused
     cfg._process_backend = {"kind": "synthetic", "args": {"rate_hz": 100, "cooling": True, "rows": 552, "columns": 1608}}
     win = ScanWindow(cfg)
     c = ScanController(win, cfg, persist_settings=False)
