@@ -116,6 +116,14 @@ One acquisition thread should own `open`/`start_stream`/`read_frame*`/`set_param
 GUI thread. To stop a worker blocked in a read, set the event given to `set_stop_event`.
 `close()` also sets it.
 
+The status getters (`get_temperature`, `cooling_state`, `get_target_temperature`, `frame_rate`,
+`sensor_bit_depth`) are called from another thread than the acquisition thread. **GenICam**: one
+thread at a time is in the camera (`_DeviceGate` in `genicam.py`). The `genicam` bindings keep the
+GIL while GenApi holds its node-map lock, so two threads in one node map can stop the whole
+process, and a read of a camera being closed is a segfault. A getter never waits for a setting
+change, start, stop or close; it returns its last reading meanwhile. Code that touches a node or
+the acquirer must go through the gate.
+
 ## Adding a backend
 
 1. Create `modules/camera/<name>_camera.py` with a subclass of `AbstractCameraBackend`.

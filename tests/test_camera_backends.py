@@ -6,6 +6,9 @@ check that all three behave identically from the application's point of view
 """
 import contextlib
 import importlib
+import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -589,3 +592,283 @@ def test_genicam_forgets_the_last_readings_when_it_opens_again(genicam):
         release.set()
         closer.join(10)
     assert during == [None, -999.0]     # not the 121.6 Hz and 36 C of the camera that was open before
+
+
+# ───────────────────────────── GigE: settings against reads of another thread ─────────────────────────────
+# genicam's bindings keep the GIL and the node map's own lock is held while it calls back into Python for the bytes, so two
+# threads inside one node map can wait for each other for ever: the whole process stands still (Orin, "no heartbeat").
+
+class _OneThread:
+    """A node map that notes when a second thread enters while another is inside (each access is given time to overlap)."""
+    def __init__(self, nodes):
+        self.nodes_, self.inside, self.lock, self.overlaps, self.count = nodes, {}, threading.Lock(), [], 0
+
+    @contextlib.contextmanager
+    def visit(self, what):
+        me = threading.get_ident()
+        with self.lock:
+            self.count += 1
+            self.inside[me] = self.inside.get(me, 0) + 1
+            if len(self.inside) > 1:
+                self.overlaps.append(what)
+        try:
+            time.sleep(0.0005)
+            yield
+        finally:
+            with self.lock:
+                self.inside[me] -= 1
+                if not self.inside[me]:
+                    del self.inside[me]
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        with self.visit(name):
+            return _OneThreadNode(self, name, getattr(self.nodes_, name))
+
+
+class _OneThreadNode:
+    def __init__(self, watch, name, node):
+        self.__dict__.update(_watch=watch, _name=name, _node=node)
+
+    def __getattr__(self, attribute):
+        with self._watch.visit('%s.%s' % (self._name, attribute)):
+            return getattr(self._node, attribute)
+
+    def __setattr__(self, attribute, value):
+        with self._watch.visit('%s.%s=' % (self._name, attribute)):
+            setattr(self._node, attribute, value)
+
+
+def _watch_threads(camera):
+    """Every way the backend and harvesters reach the camera goes through one :class:`_OneThread`."""
+    watch = camera._nm = _OneThread(camera._nm)
+    acquirer = camera._ia
+    for name in ('start', 'stop', 'destroy'):
+        def call(real=getattr(acquirer, name), name=name):
+            with watch.visit(name):
+                time.sleep(0.002)
+                real()
+        setattr(acquirer, name, call)
+    return watch
+
+
+@contextlib.contextmanager
+def _reading_status(camera, threads=2):
+    """Threads that read the status without pause until the block ends (the heartbeat, the GUI)."""
+    stop, errors, reads = threading.Event(), [], []
+
+    def read():
+        while not stop.is_set():
+            try:
+                reads.append(_status(camera))
+            except Exception as exc:                                    # noqa: BLE001 - reported by the test
+                errors.append(exc)
+            time.sleep(0.0005)
+
+    readers = [threading.Thread(target=read, daemon=True) for _ in range(threads)]
+    for reader in readers:
+        reader.start()
+    try:
+        yield reads
+    finally:
+        stop.set()
+        for reader in readers:
+            reader.join(20)
+    assert not errors and reads and not any(reader.is_alive() for reader in readers)
+
+
+def test_genicam_never_has_two_threads_in_the_camera(genicam):
+    camera = _camera_with_status_nodes(genicam)
+    camera._nm.n['TimestampLatch'] = _Node(camera._nm, 'TimestampLatch', 0)
+    camera._nm.n['TimestampLatchValue'] = _Node(camera._nm, 'TimestampLatchValue', 1000)
+    camera._tick_hz = 1e9
+    camera._nm.n['PixelFormat']._v = 'Mono16'           # says nothing of the bits: they are read from SensorPixelSize
+    watch = _watch_threads(camera)
+    with _reading_status(camera) as reads:
+        camera.start_stream()
+        for i in range(6):
+            camera.stop_stream()                        # what the engine does for a gain / exposure / bin change
+            camera.set_params(gain=1 + i % 3, exposure_ms=2 + i)
+            camera.set_bin(1 + i % 2)
+            camera.start_stream()
+            assert camera.frame_rate() == 121.6
+            assert camera.camera_clock_offset_ns() is not None
+            camera.set_target_temperature(10.0 + i)
+            camera._bits_by_format = {}                 # first frame of a format: its bits are read from the camera
+            assert camera.read_frame_raw(timeout_ms=100) is not None
+            camera._info.height += 2                    # a frame of another size: the geometry is read again
+            assert camera.read_frame_raw(timeout_ms=100) is not None
+        served = len(reads)
+        camera.close()
+    assert watch.overlaps == []
+    assert served > 0 and watch.count > 200
+
+
+def test_genicam_status_stays_out_of_a_camera_being_opened(genicam):
+    camera = genicam()
+    opening, release, inside = threading.Event(), threading.Event(), []
+    tune = camera._tune_gige
+
+    def slow_tune():                                    # the node map is there, the settings are being written
+        inside.append(camera._nm)
+        camera._nm = _Watched(camera._nm, opening)
+        opening.set()
+        release.wait(10)
+        inside.append(list(camera._nm.taken))
+        camera._nm = inside[0]
+        tune()
+
+    camera._tune_gige = slow_tune
+    opener = threading.Thread(target=camera.open)
+    opener.start()
+    try:
+        assert opening.wait(5)
+        during = (camera.get_temperature(), camera.frame_rate())
+    finally:
+        release.set()
+        opener.join(10)
+    assert during == (-999.0, None) and inside[1] == []
+    assert camera.get_temperature() == 36.0
+    camera.close()
+
+
+def test_genicam_status_does_not_wait_for_a_setting(genicam):
+    """The heartbeat thread reads the status: while a change runs it gets the last readings, at once."""
+    camera = _camera_with_status_nodes(genicam)
+    before = _status(camera)
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowGain:
+        min, max = 0.0, 24.0
+        value = property(lambda self: 5.0, lambda self, v: (entered.set(), release.wait(10)))
+
+    camera._nm.n['Gain'] = SlowGain()
+    changer = threading.Thread(target=lambda: camera.set_params(gain=5, exposure_ms=3))
+    changer.start()
+    try:
+        assert entered.wait(5)
+        camera._nm.n['DeviceTemperature']._v = 40.0
+        started = time.perf_counter()
+        during = _status(camera)
+        waited = time.perf_counter() - started
+    finally:
+        release.set()
+        changer.join(10)
+    assert during == before and waited < 0.5
+    assert camera.get_temperature() == 40.0             # and the new one as soon as the change is over
+
+
+def test_genicam_own_reading_after_a_change_is_not_an_old_one(genicam):
+    """The engine takes the line rate from frame_rate() after a change: it waits for a status read in progress."""
+    camera = _camera_with_status_nodes(genicam)
+    assert camera.frame_rate() == 121.6
+    reading, release = threading.Event(), threading.Event()
+
+    class SlowNode:
+        @property
+        def value(self):
+            reading.set()
+            release.wait(10)
+            return 41.0
+
+    camera._nm.n['DeviceTemperature'] = SlowNode()
+    camera._nm.n['AcquisitionFrameRate']._v = 60.0
+    reader = threading.Thread(target=camera.get_temperature)
+    reader.start()
+    assert reading.wait(5)
+    threading.Timer(0.8, release.set).start()           # longer than a status read of any other thread waits
+    assert camera.frame_rate() == 60.0
+    reader.join(10)
+
+
+def test_genicam_leaves_ctrl_c_to_the_application(genicam, monkeypatch):
+    """harvesters installs a SIGINT handler that destroys the camera under the acquisition thread."""
+    core = sys.modules['harvesters.core']
+    create = core.Harvester.create
+
+    def create_with_handler(self, index):
+        signal.signal(signal.SIGINT, lambda *a: None)
+        return create(self, index)
+
+    monkeypatch.setattr(core.Harvester, 'create', create_with_handler)
+    before = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)    # as the acquisition process has it
+        camera = genicam()
+        camera.open()
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        camera.close()
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+#: Run in a process of its own (it hangs for good when the backend lets two threads in): the real GenApi library, whose port
+#: is Python as harvesters connects it, and the real backend. argv: number of changes, round trip in ms.
+_REAL_LIBRARY = r"""
+import ctypes, sys, threading, time, types
+from genicam.genapi import AbstractPort, EAccessMode, NodeMap
+from modules.camera.genicam import GenICamBackend
+changes, trip = int(sys.argv[1]), int(sys.argv[2])
+NAMES = ('DeviceTemperature', 'AcquisitionFrameRate', 'Gain', 'ExposureTime', 'Width', 'Height')
+REG = ('<IntReg Name="%s"><Address>%d</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort>'
+       '<Cachable>NoCache</Cachable><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>')
+XML = ('<?xml version="1.0" encoding="utf-8"?><RegisterDescription ModelName="T" VendorName="T" StandardNameSpace="None" '
+       'SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0" MajorVersion="1" MinorVersion="0" '
+       'SubMinorVersion="0" ToolTip="" ProductGuid="11111111-1111-1111-1111-111111111111" '
+       'VersionGuid="11111111-1111-1111-1111-111111111112" xmlns="http://www.genicam.org/GenApi/Version_1_1" '
+       'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Category Name="Root" NameSpace="Standard">'
+       + ''.join('<pFeature>%s</pFeature>' % n for n in NAMES) + '</Category>'
+       + ''.join(REG % (n, 100 + 100 * i) for i, n in enumerate(NAMES))
+       + '<Port Name="Device" NameSpace="Standard"/></RegisterDescription>')
+if sys.platform == 'win32':                                  # PyDLL keeps the GIL, as the gentl binding does
+    native = ctypes.PyDLL('kernel32').Sleep
+else:
+    native = lambda ms, usleep=ctypes.PyDLL(None).usleep: usleep(ms * 1000)
+
+class Port(AbstractPort):
+    def read(self, address, length):
+        native(trip)
+        return bytes([64, 0, 0, 0])[:length]
+    def write(self, address, value):
+        native(trip)
+    def get_access_mode(self):
+        return EAccessMode.RW
+
+nodes = NodeMap(); nodes.load_xml_from_string(XML); port = Port(); nodes.connect(port, 'Device')
+camera = GenICamBackend(cti_path='none')
+camera._nm, camera._is_open = nodes, True
+camera._ia = types.SimpleNamespace(start=lambda: nodes.Width.value, stop=lambda: nodes.Width.value, destroy=lambda: None)
+ended, reads = threading.Event(), []
+def status():
+    while not ended.is_set():
+        reads.append((camera.get_temperature(), camera.frame_rate()))
+        time.sleep(0.002)
+readers = [threading.Thread(target=status, daemon=True) for _ in range(2)]
+[r.start() for r in readers]
+camera.start_stream()
+for i in range(changes):
+    camera.stop_stream()
+    camera.set_params(gain=5 + i % 3, exposure_ms=0.05)
+    camera.start_stream()
+    assert camera.frame_rate() == 64.0
+    time.sleep(0.002)
+ended.set()
+[r.join() for r in readers]
+camera.close()
+print('CHANGES', changes, 'READS', len(reads), 'FRESH', sum(r == (64.0, 64.0) for r in reads), flush=True)
+"""
+
+
+def test_genicam_settings_and_status_with_the_real_genapi_library():
+    pytest.importorskip('genicam.genapi', reason='needs the genicam package (installed with harvesters)')
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, PYTHONPATH=root)
+    try:
+        run = subprocess.run([sys.executable, '-c', _REAL_LIBRARY, '25', '4'], cwd=root, env=env, capture_output=True,
+                             text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        pytest.fail('the process stood still: two threads were inside the node map')
+    assert run.returncode == 0, run.stderr[-2000:]
+    words = run.stdout.split()
+    assert words[:2] == ['CHANGES', '25'] and int(words[5]) > 0, run.stdout

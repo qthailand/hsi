@@ -25,7 +25,11 @@ Data conventions:
 
 Threading:
     One acquisition thread for ``open``/``start_stream``/``read_frame*``/``set_params``/
-    ``set_bin``; ``set_stop_event`` may be given an event set from another thread.
+    ``set_bin``; ``set_stop_event`` may be given an event set from another thread. The status
+    getters (temperature, cooler, frame rate, bit depth) may be called from any thread: one thread
+    at a time is in the camera (:class:`_DeviceGate`), and a getter that would have to wait for a
+    change or a close returns its last reading. New code that touches a node, or ``_ia``, must go
+    through the gate: two threads in a node map can stop the whole process.
 
 Quirks:
     ``set_bin`` retries a refused bin with a minimal ROI and restores the full frame
@@ -36,6 +40,7 @@ import functools
 import logging
 import os
 import re
+import signal
 import threading
 import numpy as np
 import faulthandler
@@ -148,69 +153,124 @@ def pixel_format_bits(name):
     return int(match.group(1)) if match else None
 
 
-CLOSE_WAIT_S = 5.0        # longest wait of a close for the node reads of other threads (one read is a GigE round trip)
+CLOSE_WAIT_S = 5.0        # longest wait of a close for a thread still inside the camera
+STATUS_WAIT_S = 0.5       # longest wait of a status read for another one (a few ms each; the heartbeat may miss 3 s)
 
 
-class _CloseGate:
-    """Keeps the node access of other threads and the destruction of the device apart.
+class _DeviceGate:
+    """Lets one thread at a time into the camera: its node map, and harvesters' start / stop / destroy, which use it.
 
-    The thread that closes the camera is not the one that asks for its status (the acquisition process's main thread,
-    the GUI in thread mode), and a node read of a device being destroyed is a use-after-free inside the producer: a
-    segfault on the Orin. Node access from such a thread goes through :meth:`access`, which never waits -- one of them
-    sends the heartbeat -- but refuses while a close runs; the close waits for the accesses already running.
+    Two threads are in there otherwise: the acquisition thread (settings, stream, close) and the one that asks for the
+    status (the acquisition process's main thread, the GUI in thread mode). Two things go wrong without the gate, both
+    seen on the Orin:
 
-    Limit: after :data:`CLOSE_WAIT_S` the close goes on even with an access still running (a stuck link must not keep
-    the application from closing). Two threads calling ``close()`` at once are not serialised here; no caller does.
+    * *Deadlock.* The ``genicam`` bindings never release the GIL, and GenApi holds the node map's own lock while it calls
+      back into Python (harvesters' port) for the bytes. When Python switches threads inside that callback and the other
+      thread takes a node, it waits for the node map holding the GIL, and the first one waits for the GIL: the whole
+      process stands still ("no heartbeat" in the middle of a gain change).
+    * *Use after free.* A node read of a device being destroyed is a segfault inside the producer.
+
+    The acquisition side *waits* for its turn (:meth:`hold`). A status read (:meth:`reading`) waits for another read
+    only, never for a change or a close -- one of those threads sends the heartbeat -- and is refused instead: its caller
+    then answers with the last value. A thread may enter again while it is inside.
+
+    Not behind the gate, because no node is involved: waiting for a frame and converting it. harvesters does read nodes
+    there if the producer does not tell a buffer's size or format, or with chunk data; for the first see
+    :meth:`GenICamBackend._fetch_payload`, the second is off (``_open_device``).
     """
 
     def __init__(self):
         self._changed = threading.Condition()
-        self._users = 0
-        self._closers = 0
+        self._holder = None                  # ident of the thread inside
+        self._depth = 0
+        self._changes = 0                    # changes inside or waiting to enter: status reads are refused
+        self._changer = None                 # ident of the thread that made the last change
 
     @contextlib.contextmanager
-    def access(self):
-        """Yield True when nodes may be used until the block ends, False while the device is being closed."""
-        with self._changed:
-            allowed = not self._closers
-            if allowed:
-                self._users += 1
-        try:
-            yield allowed
-        finally:
-            if allowed:
-                with self._changed:
-                    self._users -= 1
-                    self._changed.notify_all()
+    def hold(self, change=False, timeout=None):
+        """Wait until no other thread is inside, and keep them out until the block ends.
 
-    @contextlib.contextmanager
-    def closing(self):
-        """Refuse new node access, wait for what runs, and hold it off until the block ends."""
+        Args:
+            change: The block may last (a setting, start, stop, open, close): status reads do not wait for it.
+            timeout: Longest wait in seconds (``None``: as long as it takes). Yields False, with the other thread still
+                inside, when it runs out.
+        """
+        me = threading.get_ident()
+        entered = False
         with self._changed:
-            self._closers += 1
-            if not self._changed.wait_for(lambda: not self._users, CLOSE_WAIT_S):
-                logger.warning("GenICam close: a node read is still running after %.0f s; closing anyway",
-                               CLOSE_WAIT_S)
+            self._changes += change
+            if change:
+                self._changed.notify_all()                       # reads still waiting for their turn give up
         try:
-            yield
+            with self._changed:
+                entered = self._changed.wait_for(lambda: self._holder in (None, me), timeout)
+                if entered:
+                    self._holder, self._depth = me, self._depth + 1
+                if change:
+                    self._changer = me
+            yield entered
         finally:
             with self._changed:
-                self._closers -= 1
+                self._changes -= change
+                self._leave(entered)
+
+    @contextlib.contextmanager
+    def reading(self):
+        """Yield True when nodes may be read until the block ends, False when a change or a close has the camera.
+
+        The thread that made the last change waits for as long as another read takes: what it reads next (the frame rate
+        after the change) must not be an old value.
+        """
+        me = threading.get_ident()
+        entered = False
+        try:
+            with self._changed:
+                if self._holder != me:
+                    longest = None if self._changer == me else STATUS_WAIT_S
+                    if not self._changed.wait_for(lambda: self._changes or self._holder is None, longest):
+                        logger.warning("GenICam: a node read takes over %.1f s; the last reading is used", STATUS_WAIT_S)
+                entered = self._holder == me or (self._holder is None and not self._changes)
+                if entered:
+                    self._holder, self._depth = me, self._depth + 1
+            yield entered
+        finally:
+            with self._changed:
+                self._leave(entered)
+
+    def _leave(self, entered):
+        if entered:
+            self._depth -= 1
+            if not self._depth:
+                self._holder = None
+        self._changed.notify_all()
 
 
 def _status_reading(missing):
-    """A status getter any thread may call: while the camera is being closed it returns what it returned last
-    (``missing(self)`` if it never ran) without touching the camera."""
+    """A status getter any thread may call: while another thread changes, opens or closes the camera it returns what it
+    returned last (``missing(self)`` if it never ran) without touching the camera."""
     def decorate(read):
         @functools.wraps(read)
         def guarded(self):
-            with self._gate.access() as allowed:
+            with self._gate.reading() as allowed:
                 if not allowed:
-                    return self._last_status[read.__name__] if read.__name__ in self._last_status else missing(self)
+                    last = self._last_status.get(read.__name__, _NEVER_READ)
+                    return missing(self) if last is _NEVER_READ else last
                 value = self._last_status[read.__name__] = read(self)
                 return value
         return guarded
     return decorate
+
+
+_NEVER_READ = object()
+
+
+def _device_change(method):
+    """A method that changes the camera: no other thread is in it meanwhile, and status reads do not wait for it."""
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._gate.hold(change=True):
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 class GenICamBackend(AbstractCameraBackend):
@@ -254,8 +314,9 @@ class GenICamBackend(AbstractCameraBackend):
         self._h = None
         self._ia = None
         self._nm = None
-        self._gate = _CloseGate()            # close() against the status reads of other threads
-        self._last_status: dict = {}         # what the status getters returned last (served during a close)
+        self._gate = _DeviceGate()           # one thread at a time in the camera
+        self._closing = False
+        self._last_status: dict = {}         # what the status getters returned last (served during a change or close)
 
         # state
         self._current_bin: int = 1
@@ -453,6 +514,10 @@ class GenICamBackend(AbstractCameraBackend):
     # ══════════════════════════════════════════════════════
 
     def _refresh_info(self) -> None:
+        with self._gate.hold():
+            self._read_info()
+
+    def _read_info(self) -> None:
         width = int(self._read_node("Width") or 0)
         height = int(self._read_node("Height") or 0)
         pixel_format = self._read_node("PixelFormat")
@@ -570,6 +635,7 @@ class GenICamBackend(AbstractCameraBackend):
             except Exception:
                 pass
 
+    @_device_change
     def set_params(self, gain: int, exposure_ms: int) -> None:
         """Clamp and apply gain and exposure, then refresh ``info``.
 
@@ -588,6 +654,7 @@ class GenICamBackend(AbstractCameraBackend):
             self._set_exposure(self.exposure_ms * 1000.0)
             self._refresh_info()
 
+    @_device_change
     def set_bin(self, bin_value: int) -> None:
         """Apply the same bin horizontally and vertically.
 
@@ -666,6 +733,7 @@ class GenICamBackend(AbstractCameraBackend):
     #  Hardware lifecycle — base class calls these
     # ══════════════════════════════════════════════════════
 
+    @_device_change
     def _open_device(self) -> None:
         """Load the producer, create the acquirer, tune GigE/frame-rate and apply defaults.
 
@@ -682,7 +750,10 @@ class GenICamBackend(AbstractCameraBackend):
                 "No device found. ตรวจสอบ IP/subnet/firewall"
             )
 
-        self._ia = self._h.create(self.camera_index)
+        self._ia = self._create_acquirer()
+        # harvesters would go through the node map for every frame that carries chunk data; nothing here uses chunks. An
+        # attribute, harmless where unknown, rather than create(config=...), which older harvesters do not take.
+        self._ia._enable_auto_chunk_data_update = False
         self._ia.buffer_handling_mode = "OldestFirst"
         self._ia.num_buffers = self.BUFFER_COUNT
         self._nm = self._ia.remote_device.node_map
@@ -718,30 +789,46 @@ class GenICamBackend(AbstractCameraBackend):
         # compile (or load from numba's cache) the Mono12Packed unpacker now, not on the first frame
         unpack_mono12packed(np.zeros((1, 3), np.uint8), np.zeros((1, 2), np.uint16), 4)
 
+    def _create_acquirer(self):
+        """The acquirer of the camera, without the Ctrl-C handler harvesters installs with it (on the main thread): that
+        one destroys the camera at once, past the gate and under the acquisition thread, and undoes the acquisition
+        process's "ignore Ctrl-C"."""
+        before = signal.getsignal(signal.SIGINT)
+        try:
+            return self._h.create(self.camera_index)
+        finally:
+            if threading.current_thread() is threading.main_thread() and before is not None:
+                signal.signal(signal.SIGINT, before)
+
     def _close_device(self) -> None:
         """Set the stop event and destroy the acquirer and Harvester; errors are swallowed."""
         if self._stop_event is not None:
             self._stop_event.set()
 
-        with self._gate.closing():           # no other thread is inside a node of this device from here
-            # each step is logged before it starts: a native crash in the producer then says which call it was in
-            if self._ia is not None:
-                logger.info("GenICam close: destroying the acquirer")
-                try:
-                    self._ia.destroy()
-                except Exception:
-                    pass
-            self._ia = None
-            self._nm = None
+        self._closing = True
+        try:
+            with self._gate.hold(change=True, timeout=CLOSE_WAIT_S) as alone:
+                self._warn_not_alone(alone, "close")
+                # each step is logged before it starts: a native crash in the producer then says which call it was in
+                if self._ia is not None:
+                    logger.info("GenICam close: destroying the acquirer")
+                    try:
+                        self._ia.destroy()
+                    except Exception:
+                        pass
+                self._ia = None
+                self._nm = None
 
-            if self._h is not None:
-                logger.info("GenICam close: resetting Harvester")
-                try:
-                    self._h.reset()
-                except Exception:
-                    pass
-            self._h = None
-            logger.info("GenICam close: done")
+                if self._h is not None:
+                    logger.info("GenICam close: resetting Harvester")
+                    try:
+                        self._h.reset()
+                    except Exception:
+                        pass
+                self._h = None
+                logger.info("GenICam close: done")
+        finally:
+            self._closing = False
 
     #: Waits (s) before each AcquisitionStart attempt. After a binning/ROI change some cameras
     #: are busy re-configuring the sensor and answer the start command with GC_ERR_IO.
@@ -762,29 +849,42 @@ class GenICamBackend(AbstractCameraBackend):
                 break
             if delay:
                 time.sleep(delay)
-            try:
-                self._ia.start()
-                if attempt:
-                    logger.warning("GenICam acquisition started after %d retries", attempt)
-                return
-            except Exception as exc:
-                last_error = exc
-                logger.warning("GenICam AcquisitionStart failed (attempt %d/%d): %s",
-                               attempt + 1, len(self.START_RETRY_DELAYS), exc)
+            with self._gate.hold(change=True):       # per attempt: a close from another thread gets in between two
+                if self._ia is None:
+                    raise RuntimeError("GenICam backend was closed")
                 try:
-                    self._ia.stop()
-                except Exception:
-                    pass
+                    self._ia.start()
+                    if attempt:
+                        logger.warning("GenICam acquisition started after %d retries", attempt)
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning("GenICam AcquisitionStart failed (attempt %d/%d): %s",
+                                   attempt + 1, len(self.START_RETRY_DELAYS), exc)
+                    try:
+                        self._ia.stop()
+                    except Exception:
+                        pass
         raise last_error if last_error is not None else RuntimeError("GenICam start interrupted")
 
     def _stop_device(self) -> None:
         """Stop the acquirer; errors are swallowed."""
-        if self._ia is not None:
+        with self._gate.hold(change=True, timeout=CLOSE_WAIT_S) as alone:
+            if self._ia is None:
+                return
+            self._warn_not_alone(alone, "stop")
             logger.info("GenICam: stopping the acquirer")
             try:
                 self._ia.stop()
             except Exception:
                 pass
+
+    @staticmethod
+    def _warn_not_alone(alone, what):
+        """A stuck link must not keep the application from closing: the stop or close goes on after CLOSE_WAIT_S."""
+        if not alone:
+            logger.warning("GenICam %s: another thread is still in the camera after %.0f s; going on anyway",
+                           what, CLOSE_WAIT_S)
 
     # ══════════════════════════════════════════════════════
     #  Fetch — fetch + convert by pixel format (8 -> uint8, 10/12/14 -> uint16 scaled)
@@ -867,13 +967,18 @@ class GenICamBackend(AbstractCameraBackend):
             return self._source_bits
         bits = self._bits_by_format.get(data_format)
         if bits is None:
-            if data_format != self._info.image_format:
-                self._refresh_info()               # format changed on the camera: follow it
-            bits = self._bits_by_format[data_format] = self._bits_for(data_format)
+            with self._gate.hold():
+                if data_format != self._info.image_format:
+                    self._refresh_info()           # format changed on the camera: follow it
+                bits = self._bits_by_format[data_format] = self._bits_for(data_format)
         return bits
 
     def _fetch_payload(self, timeout_ms, provide):
-        """harvesters' payload path: it expands the pixels, ``_convert``/``_convert_into`` scale them."""
+        """harvesters' payload path: it expands the pixels, ``_convert``/``_convert_into`` scale them.
+
+        Outside the gate (the wait for a frame is inside the call), although harvesters asks the node map for the size or
+        format of a buffer whose producer does not tell them. The SVS producer does, and the fxo992 does not come here.
+        """
         try:
             start = time.perf_counter()
             with self._ia.fetch(timeout=timeout_ms / 1000.0) as buffer:   # harvesters takes seconds
@@ -955,7 +1060,8 @@ class GenICamBackend(AbstractCameraBackend):
             data2d = pixels if size == 1 else pixels.view(np.uint16)
         else:                                      # format changed under us: harvesters' own expansion
             from harvesters.core import Buffer
-            payload = Buffer(module=raw, node_map=self._ia.remote_device.node_map, acquire=self._ia).payload
+            with self._gate.hold():                # reads nodes if the producer lacks the buffer's size or format
+                payload = Buffer(module=raw, node_map=self._ia.remote_device.node_map, acquire=self._ia).payload
             comp = payload.components[0]
             data2d = comp.data.reshape(h, w)
         if provide is not None:
@@ -994,17 +1100,18 @@ class GenICamBackend(AbstractCameraBackend):
         GigE), so the offset is good to about half of it.  Returns ``None`` if the camera
         has no latch node or the value cannot be read.  Acquisition thread only.
         """
-        for command, value_node in (("GevTimestampControlLatch", "GevTimestampValue"),
-                                    ("TimestampLatch", "TimestampLatchValue")):
-            if not self._has_node(command):
-                continue
-            before = time.perf_counter_ns()
-            if not self._exec_node(command):
-                return None
-            after = time.perf_counter_ns()
-            camera_ns = self._camera_ns(self._read_node(value_node))
-            return None if camera_ns is None else camera_ns - (before + after) // 2
-        return None
+        with self._gate.hold():                    # first, so that the wait is not in the round trip
+            for command, value_node in (("GevTimestampControlLatch", "GevTimestampValue"),
+                                        ("TimestampLatch", "TimestampLatchValue")):
+                if not self._has_node(command):
+                    continue
+                before = time.perf_counter_ns()
+                if not self._exec_node(command):
+                    return None
+                after = time.perf_counter_ns()
+                camera_ns = self._camera_ns(self._read_node(value_node))
+                return None if camera_ns is None else camera_ns - (before + after) // 2
+            return None
 
     def _bits_for(self, pixel_format) -> int:
         """Bits carried per pixel: the pixel format if it says 8-14, else ``SensorPixelSize``, else 12."""
@@ -1134,9 +1241,9 @@ class GenICamBackend(AbstractCameraBackend):
         Raises:
             RuntimeError: no set-point node, the camera refused the value, or it is being closed.
         """
-        with self._gate.access() as allowed:
-            if not allowed:
-                raise RuntimeError("GenICam camera is closing")
+        if self._closing:
+            raise RuntimeError("GenICam camera is closing")
+        with self._gate.hold(change=True):
             self._write_target_temperature(temp_c)
 
     def _write_target_temperature(self, temp_c: float) -> None:

@@ -19,7 +19,9 @@ Threading:
     The streaming calls (``open``/``close``/``start_stream``/``stop_stream``/
     ``read_frame*``/``set_params``/``set_bin``/``set_target_temperature``) belong to one
     acquisition thread.
-    ``info``, ``current_bin`` and the range properties are plain reads.
+    ``info``, ``current_bin`` and the range properties are plain reads. The status getters
+    (temperature, cooler, ``frame_rate``, ``sensor_bit_depth``) are also called from another
+    thread (the GUI, the acquisition process's main thread); they must not wait long there.
     ``set_stop_event`` lets another thread abort a blocked read.
 
 Example:
