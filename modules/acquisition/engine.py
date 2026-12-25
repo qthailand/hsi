@@ -231,6 +231,7 @@ class AcquisitionEngine:
 
         self._lock = threading.Lock()
         self._pending_params: tuple[int, float] | None = None
+        self._params_in_flight = False            # taken by the worker, not applied yet
         self._pending_target_temperature: float | None = None
         self._pending_bin: int | None = None
         self._pending_wavelength = None
@@ -645,9 +646,9 @@ class AcquisitionEngine:
 
     @property
     def params_pending(self) -> bool:
-        """True while a requested gain / exposure is queued (until the worker applies it)."""
+        """True while a requested gain / exposure is queued or being applied."""
         with self._lock:
-            return self._pending_params is not None
+            return self._pending_params is not None or self._params_in_flight
 
     def start_raw_tap(self, count: int, target=None, skip: int = 0) -> RawTap:
         """Copies of the next ``count`` raw frames read with ``target`` ``(bin, gain, exposure_ms)``
@@ -1397,9 +1398,15 @@ class AcquisitionEngine:
         with self._lock:
             params = self._pending_params
             self._pending_params = None
+            self._params_in_flight = params is not None
         if params is None:
             return
-        gain, exposure_ms = params
+        try:
+            self._apply_params(*params)
+        finally:
+            self._params_in_flight = False
+
+    def _apply_params(self, gain: int, exposure_ms: float):
         logger.info("Apply params: gain=%s exp=%.3f ms", gain, exposure_ms)
         self.backend.stop_stream()
         failed = False
@@ -1412,9 +1419,10 @@ class AcquisitionEngine:
         self.backend.start_stream()
         if self._saturation_tracker is not None:
             self._saturation_tracker.reset_level()
+        self._report_frame_rate("exposure/gain change")     # first: who hears "applied" may plan a scan with it
+        self._params_in_flight = False
         if not failed:
             self.sink.params_applied()
-        self._report_frame_rate("exposure/gain change")
 
     def _apply_pending_target_temperature(self):
         with self._lock:

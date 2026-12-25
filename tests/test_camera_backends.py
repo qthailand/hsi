@@ -782,6 +782,98 @@ def test_genicam_own_reading_after_a_change_is_not_an_old_one(genicam):
     reader.join(10)
 
 
+class _FrameTimer:
+    """A camera whose AcquisitionFrameRate is a timer, as the fxo992's: a frame can only begin at a tick, and a tick that
+    comes before the last exposure is over is lost. ``dynamic``: the node's maximum follows the exposure (other cameras)."""
+    LIMIT, GAP_US = 121.6, 220.0
+
+    def __init__(self, nodes, dynamic=False, exposure_us=1000.0, minimum=1.0):
+        self.nodes, self.dynamic = nodes, dynamic
+        nodes.n['ExposureTime']._v = exposure_us
+        node = nodes.n['AcquisitionFrameRate'] = _Node(nodes, 'AcquisitionFrameRate', 30.0, minimum, self.maximum)
+        write = nodes.write
+
+        def checked(name, value):
+            if name == 'AcquisitionFrameRate' and not node.min <= value <= node.max + 1e-6:
+                raise ValueError('out of range: %s' % value)
+            write(name, value)
+            if name == 'ExposureTime' and self.dynamic:
+                self.nodes.n[name]._v = value
+                node._v = min(node._v, node.max)
+
+        nodes.write = checked
+
+    def needed_us(self):
+        return self.nodes.n['ExposureTime'].value + self.GAP_US
+
+    def maximum(self):
+        return min(self.LIMIT, 1e6 / self.needed_us()) if self.dynamic else self.LIMIT
+
+    def delivered(self):
+        """Frames a second that really come."""
+        tick = 1e6 / self.nodes.n['AcquisitionFrameRate'].value
+        return 1e6 / (tick * max(1, int(np.ceil(self.needed_us() / tick - 1e-9))))
+
+
+def _camera_with_timer(genicam, monkeypatch, **timer):
+    camera, made = genicam(), []
+    monkeypatch.setattr(camera, '_create_acquirer', lambda: made.append(_Acquirer()) or
+                        setattr(made[0], 'timer', _FrameTimer(made[0].nodes, **timer)) or made[0])
+    camera.open()
+    return camera, made[0].timer
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_genicam_frame_rate_follows_the_exposure(genicam, monkeypatch, dynamic):
+    """Orin 2026-12-25: past 8 ms the fxo992 fell from 121.6 to 60.8 Hz, and still reported 121.6."""
+    camera, timer = _camera_with_timer(genicam, monkeypatch, dynamic=dynamic)
+    for exposure_ms, least in ((5, 121.6), (8, 121.6), (8.3, 115), (10, 97), (16, 61), (20, 49), (50, 19.8), (10, 97), (5, 121.6)):
+        camera.set_params(gain=1, exposure_ms=exposure_ms)
+        assert timer.nodes.n['ExposureTime'].value == exposure_ms * 1000.0
+        assert timer.delivered() >= least - 1e-6, (exposure_ms, timer.delivered())
+        assert camera.frame_rate() == pytest.approx(timer.delivered()), exposure_ms
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_genicam_a_long_exposure_left_in_the_camera_does_not_limit_the_next_session(genicam, monkeypatch, dynamic):
+    camera, timer = _camera_with_timer(genicam, monkeypatch, dynamic=dynamic, exposure_us=50_000.0)
+    assert timer.nodes.n['ExposureTime'].value == 1000.0 and camera.frame_rate() == pytest.approx(121.6)
+
+
+def test_genicam_frame_rate_stays_in_the_range_of_the_node(genicam, monkeypatch):
+    camera, timer = _camera_with_timer(genicam, monkeypatch, minimum=5.0)
+    camera.set_params(gain=1, exposure_ms=900)
+    assert camera.frame_rate() == 5.0
+
+
+def test_genicam_turns_the_rate_on_when_it_is_locked_while_off(genicam, monkeypatch, caplog):
+    """open() switches AcquisitionFrameRateEnable off; some cameras then lock AcquisitionFrameRate."""
+    camera, timer = _camera_with_timer(genicam, monkeypatch)
+    nodes = timer.nodes
+    nodes.n['AcquisitionFrameRateEnable'] = _Node(nodes, 'AcquisitionFrameRateEnable', False)
+    write = nodes.write
+
+    def locked(name, value):
+        if name == 'AcquisitionFrameRate' and nodes.n['AcquisitionFrameRateEnable'].value is not True:
+            raise RuntimeError('not writable')
+        write(name, value)
+
+    nodes.write = locked
+    with caplog.at_level('WARNING'):
+        camera.set_params(gain=1, exposure_ms=20)
+    assert timer.delivered() == pytest.approx(camera.frame_rate()) and timer.delivered() > 49
+    assert 'refused' not in caplog.text
+
+
+def test_genicam_says_when_the_camera_refuses_the_frame_rate(genicam, monkeypatch, caplog):
+    camera, timer = _camera_with_timer(genicam, monkeypatch)
+    write = timer.nodes.write
+    timer.nodes.write = lambda name, value: 1 / 0 if name == 'AcquisitionFrameRate' else write(name, value)
+    with caplog.at_level('WARNING'):
+        camera.set_params(gain=1, exposure_ms=20)
+    assert timer.nodes.n['ExposureTime'].value == 20_000.0 and 'AcquisitionFrameRate' in caplog.text
+
+
 def test_genicam_leaves_ctrl_c_to_the_application(genicam, monkeypatch):
     """harvesters installs a SIGINT handler that destroys the camera under the acquisition thread."""
     core = sys.modules['harvesters.core']

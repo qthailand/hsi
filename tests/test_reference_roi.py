@@ -97,6 +97,13 @@ def test_start_scan_waits_for_a_bin_change_still_being_applied():
     with pytest.raises(RuntimeError,match='could not be started'):c.start_reference_preview(5)   # the caller learns at once
     assert c.session.reference_preview_id is None
 
+def test_start_scan_waits_for_a_gain_or_exposure_change_still_being_applied():
+    # Started now, the exposure would change mid-scan and the memory be planned for the old frame rate.
+    c=controller();statuses=[];c.win=SimpleNamespace(set_status=statuses.append)
+    c.preview_thread.params_pending=True
+    c.start_scan()
+    assert c.state==c.PREVIEW and 'exposure' in statuses[-1] and 'press Start again' in statuses[-1]
+
 def test_preview_finalization_without_cube_and_empty_failure():
     c=controller();c.state=c.SCANNING;c.session.reference_preview_id=7
     c.session.reference_columns=[np.ones((120,3),np.float32)]*4

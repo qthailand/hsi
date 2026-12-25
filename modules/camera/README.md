@@ -88,6 +88,10 @@ with create_backend(config) as camera:      # open() / close()
   at the current hardware bin. The caller owns it (always a copy, never an SDK buffer).
 * Exposure: `set_params(gain, exposure_ms)` takes **milliseconds**; `exposure_range_us`
   is in **microseconds**. Gain is in vendor units (`gain_range`).
+* Frame rate (GenICam): `set_params` also sets `AcquisitionFrameRate` to the highest rate the exposure allows
+  (`1 / (exposure + FRAME_GAP_US)`, at most the camera's maximum), so `frame_rate()` is what the camera delivers. The
+  node is a timer: left at 121.6 Hz the fxo992 skips every second tick above 8 ms and gives 60.8 Hz.
+  `python tools/exposure_rate_check.py` measures it on the camera.
 * Temperature in degrees Celsius; `-999.0` means unavailable.
 * Binning is N x N; `info.width/height` already reflect the bin.
 

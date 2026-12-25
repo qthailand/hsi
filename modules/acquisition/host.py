@@ -205,7 +205,8 @@ class _HostSink(AcquisitionSink):
         self._host.forward("target_temperature_failed", (message,))
 
     def frame_rate(self, hz):
-        """Forward."""
+        """Forward (after a fresh status)."""
+        self._host.publish_status()
         self._host.forward("frame_rate", (hz,))
 
     def wavelength_range_applied(self, info):

@@ -353,6 +353,9 @@ class GenICamBackend(AbstractCameraBackend):
         self.PACKET_SAFE = 9000
         self.SCPD_SAFE = 0
         self.SCPD_FAST = 0
+        #: Time a frame needs besides its exposure: the fxo992 still gives 121.6 Hz (8223.7 us) at an exposure of 8 ms.
+        self.FRAME_GAP_US = 223.0
+        self._framerate_cap: float | None = None     # the highest AcquisitionFrameRate, read at open
 
     # ══════════════════════════════════════════════════════
     #  Properties
@@ -581,11 +584,37 @@ class GenICamBackend(AbstractCameraBackend):
         self._set_node_value("GevSCPD", delay)
 
     def _tune_framerate(self):
+        """The highest frame rate the camera has. ``set_params`` lowers it for a long exposure (:meth:`_fit_framerate`)."""
         if self._has_node("AcquisitionFrameRate"):
+            self._set_exposure(self._exposure_range_us[0])      # the exposure of the last session may limit the maximum
             self._set_node_max("AcquisitionFrameRate")
+            rate = self._read_node("AcquisitionFrameRate")
+            self._framerate_cap = float(rate) if rate else None
         if self._has_node("AcquisitionFrameRateEnable"):
             if not self._set_node_value("AcquisitionFrameRateEnable", False):
                 self._set_node_value("AcquisitionFrameRateEnable", "Off")
+
+    def _fit_framerate(self, exposure_us: float) -> bool:
+        """Set the highest ``AcquisitionFrameRate`` at which every frame has time for ``exposure_us``.
+
+        The node is a timer: a frame begins only at a tick, and a tick that comes before the exposure is over is
+        skipped. Left at 121.6 Hz, an exposure just over 8 ms gives half the rate (60.8 Hz), one over 16 ms a third.
+        """
+        node = self._node("AcquisitionFrameRate")
+        if node is None or self._framerate_cap is None:
+            return True
+        rate = min(self._framerate_cap, 1e6 / (float(exposure_us) + self.FRAME_GAP_US))
+        try:
+            rate = max(float(node.min), min(rate, float(node.max)))
+        except Exception:
+            pass                                    # a node without limits
+        if self._set_node_value("AcquisitionFrameRate", rate):
+            return True
+        # some cameras lock the rate while its switch is off (_tune_framerate turns it off)
+        if not (self._set_node_value("AcquisitionFrameRateEnable", True)
+                or self._set_node_value("AcquisitionFrameRateEnable", "On")):
+            return False
+        return self._set_node_value("AcquisitionFrameRate", rate)
 
     def _tune_image(self):
         self._set_node_value("ExposureAuto", "Off")
@@ -637,7 +666,7 @@ class GenICamBackend(AbstractCameraBackend):
 
     @_device_change
     def set_params(self, gain: int, exposure_ms: int) -> None:
-        """Clamp and apply gain and exposure, then refresh ``info``.
+        """Clamp and apply gain and exposure, set the highest frame rate this exposure allows, then refresh ``info``.
 
         Args:
             gain: Gain in camera units, clamped to ``gain_range``.
@@ -651,7 +680,12 @@ class GenICamBackend(AbstractCameraBackend):
 
         if self._nm is not None:
             self._set_gain(self.gain)
-            self._set_exposure(self.exposure_ms * 1000.0)
+            exposure_us = self.exposure_ms * 1000.0
+            self._fit_framerate(exposure_us)        # first: a camera may refuse an exposure longer than its frame
+            self._set_exposure(exposure_us)
+            if not self._fit_framerate(self._read_node("ExposureTime") or exposure_us):
+                logger.warning("The camera refused the AcquisitionFrameRate for an exposure of %.3f ms: it may skip frames",
+                               self.exposure_ms)
             self._refresh_info()
 
     @_device_change

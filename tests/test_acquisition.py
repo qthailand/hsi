@@ -117,6 +117,25 @@ def test_every_frame_is_recorded_independent_of_the_display_throttle(engine):
     assert frames is live                                        # the live preview read this very list
 
 
+def test_the_new_frame_rate_is_known_before_the_change_counts_as_applied(engine):
+    """A scan started on "applied" reserves its memory from the rate, which follows the exposure."""
+    eng, camera, sink = engine
+    assert wait_for(lambda: sink.frames)
+    seen, pending = [], []
+    change = camera.set_params
+
+    def set_params(gain, exposure_ms):
+        pending.append(eng.params_pending)
+        change(gain, exposure_ms)
+        camera.frame_rate = lambda: 49.4
+
+    camera.set_params = set_params
+    sink.params_applied = lambda: seen.append(eng.correction_info().get("frame_rate_hz"))
+    eng.request_params(1, 20.0)
+    assert wait_for(lambda: seen) and seen == [49.4]
+    assert pending == [True] and wait_for(lambda: not eng.params_pending)
+
+
 def test_bin_change_success_and_refusal_keep_the_loop_alive(engine):
     eng, camera, sink = engine
     assert wait_for(lambda: sink.frames)

@@ -1805,6 +1805,10 @@ class ScanController:
             # Started now, the bin would be applied mid-scan (two frame widths in one cube).
             self.win.set_status("Bin change is being applied - press Start again")
             return
+        if getattr(self.preview_thread, "params_pending", False):
+            # Started now, the exposure would change mid-scan and the memory be planned for the old frame rate.
+            self.win.set_status("Gain / exposure change is being applied - press Start again")
+            return
         # A new scan replaces the last result; ask first if it was never exported.
         confirm = getattr(self.win, "confirm_discard_result", None)   # absent on test windows
         if confirm is not None and not confirm("Starting a new scan"):
