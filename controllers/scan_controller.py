@@ -97,11 +97,18 @@ class FlatFieldFrame:
         self.factors = factors
 
 
-def acquisition_mode() -> str:
+def acquisition_mode(config=None) -> str:
     """``"thread"`` (default: the camera and engine run in this process) or ``"process"`` (in a separate acquisition
-    process, Phase 2B): ``HSI_ACQUISITION_MODE``. Anything else is ``"thread"``."""
-    value = (os.getenv("HSI_ACQUISITION_MODE") or "thread").strip().lower()
-    return value if value in ("thread", "process") else "thread"
+    process, Phase 2B): ``HSI_ACQUISITION_MODE``, else ``acquisition_mode`` of ``config`` (``config/camera.json``).
+    Another value is logged and passed over."""
+    for source, value in (("HSI_ACQUISITION_MODE", os.getenv("HSI_ACQUISITION_MODE")),
+                          ("acquisition_mode in config/camera.json", getattr(config, "acquisition_mode", None))):
+        mode = str(value or "").strip().lower()
+        if mode in ("thread", "process"):
+            return mode
+        if mode:
+            logger.warning("%s is %r; it must be 'thread' or 'process'", source, value)
+    return "thread"
 
 
 def _storage_mode(controller) -> str:
@@ -188,7 +195,8 @@ class ScanController:
 
         self.backend = None
         self.preview_thread = None
-        self.process_mode = acquisition_mode() == "process"
+        self.process_mode = acquisition_mode(config) == "process"
+        logger.info("Acquisition mode: %s", "process" if self.process_mode else "thread")
         self.disable_camera = _env_enabled("HSI_DISABLE_CAMERA", False)
         self.disable_preview_thread = _env_enabled("HSI_DISABLE_PREVIEW_THREAD", False)
 

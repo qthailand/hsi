@@ -105,6 +105,7 @@ def main(argv=None) -> int:
     from modules.acquisition import frame_store as fs
     from modules.acquisition import memory_guard
 
+    os.environ["HSI_ACQUISITION_MODE"] = "thread"        # "dynamic" storage exists in thread mode only
     original_loader = app_config.load_app_config
 
     def load_config(*a, **k):

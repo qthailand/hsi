@@ -196,3 +196,27 @@ def test_profile_timing_from_processing_json_defaults_on(tmp_path):
     assert load_app_config(str(p)).profile_timing is False
     del data['profile_timing'];proc.write_text(json.dumps(data))      # older processing.json
     assert load_app_config(str(p)).profile_timing is True
+
+
+def test_acquisition_mode_from_camera_json(tmp_path,monkeypatch,caplog):
+    """camera.json chooses it, HSI_ACQUISITION_MODE overrides it, a wrong value says so and gives the default."""
+    from controllers.scan_controller import acquisition_mode
+    monkeypatch.delenv('HSI_ACQUISITION_MODE',raising=False)
+    p=settings(tmp_path);cam=p/'camera.json';data=json.loads(cam.read_text())
+    def mode(value=None):
+        data.pop('acquisition_mode',None)
+        if value is not None:data['acquisition_mode']=value
+        cam.write_text(json.dumps(data));caplog.clear()
+        return acquisition_mode(load_app_config(str(p)))
+    assert mode()=='thread' and mode('process')=='process' and mode(' Process ')=='process' and not caplog.records[1:]
+    assert mode('proces')=='thread' and "'proces'" in caplog.text and 'camera.json' in caplog.text
+    monkeypatch.setenv('HSI_ACQUISITION_MODE','thread');assert mode('process')=='thread'
+    monkeypatch.setenv('HSI_ACQUISITION_MODE','process');assert mode('thread')=='process' and acquisition_mode()=='process'
+    monkeypatch.setenv('HSI_ACQUISITION_MODE','x');assert mode('process')=='process' and 'HSI_ACQUISITION_MODE' in caplog.text
+
+
+def test_saving_camera_settings_keeps_the_acquisition_mode(tmp_path):
+    p=settings(tmp_path);cam=p/'camera.json';data=json.loads(cam.read_text())
+    data['acquisition_mode']='process';cam.write_text(json.dumps(data))
+    config=load_app_config(str(p));config._config_store.update_section('camera',{'default_gain':7})
+    saved=json.loads(cam.read_text());assert saved['acquisition_mode']=='process' and saved['default_gain']==7

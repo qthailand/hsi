@@ -80,7 +80,7 @@ def load_app_config(path: str | None = None) -> AppConfig:
                                                                  "target_temperature_c", "rotation_degree",
                                                                  "rotation_speed_dps", "linear_distance_mm",
                                                                  "linear_speed_um_s", "free_duration_s", "scan_trim_extra_ms", "stage_device",
-                                                                 "wavelength_range_nm", "camera_profile_folder",
+                                                                 "wavelength_range_nm", "camera_profile_folder", "acquisition_mode",
                                                                  "record_storage", "record_slot_policy",
                                                                  "record_lock_policy", "record_max_locked_mib",
                                                                  "record_block_mib", "record_margin"}
@@ -117,6 +117,7 @@ def load_app_config(path: str | None = None) -> AppConfig:
         preprocessing_backend=str(data.get("preprocessing_backend", "auto")).lower(),
         dark_frame_n_frames=int(data.get("dark_frame_n_frames", 50)),
         camera_profile_folder=str(data.get("camera_profile_folder", "camera_profiles")),
+        acquisition_mode=str(data.get("acquisition_mode", "thread")),
         rgb_target_wavelengths=tuple(float(v) for v in data.get("rgb_target_wavelengths", [645.0, 555.0, 465.0])),
         profile_timing=bool(data.get("profile_timing", True)),
         saturation_tracking=bool(data.get("saturation_tracking", False)),

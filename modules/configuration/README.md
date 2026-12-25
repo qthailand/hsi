@@ -51,7 +51,9 @@ store.save_wavelength_default(profile, camera_config)
                            "wavelength_base": "config/wavelength_base.json",
                            "active_wavelength": null | "camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<N>.json"}
     camera.json           camera_backend, camera_id, camera_index, cti_path, default_gain,
-                          default_exposure_ms, default_bin
+                          default_exposure_ms, default_bin,
+                          acquisition_mode (optional, "thread" | "process", default "thread"; read when
+                          the camera is opened, HSI_ACQUISITION_MODE overrides it)
     scan.json             stage_type, scan_trim_extra_ms (optional, default 0)
     processing.json       resolution, raw_inverted, rgb_target_wavelengths, preprocessing_backend,
                           profile_timing (optional, default true: log [profile] stage timings),

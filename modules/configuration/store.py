@@ -32,7 +32,7 @@ from modules.contracts import WavelengthCalibration
 
 logger=logging.getLogger(__name__)
 SECTIONS={
- 'camera':('camera_backend','camera_id','camera_index','cti_path','default_gain','default_exposure_ms','default_bin','sensor_pixel_size','target_temperature_c','camera_profile_folder'),
+ 'camera':('camera_backend','camera_id','camera_index','cti_path','default_gain','default_exposure_ms','default_bin','sensor_pixel_size','target_temperature_c','camera_profile_folder','acquisition_mode'),
  'scan':('stage_type','rotation_degree','rotation_speed_dps','linear_distance_mm','linear_speed_um_s','free_duration_s','scan_trim_extra_ms','stage_device'),
  'processing':('resolution','resolution_source','fwhm_step_factor','raw_inverted','rgb_target_wavelengths','preprocessing_backend','profile_timing','saturation_tracking','wavelength_range_nm','record_storage','record_slot_policy','record_lock_policy','record_max_locked_mib','record_block_mib','record_margin'),
  'dark':('dark_frame_n_frames',),

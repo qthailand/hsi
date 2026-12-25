@@ -31,6 +31,8 @@ def pytest_configure(config):
     global _log
     config.addinivalue_line("markers", "local_allocator: about process-local anonymous blocks "
                                        "(skipped when HSI_FRAME_ALLOCATOR=shared)")
+    # the tests choose the mode themselves (process mode sets the variable), not the config of this machine
+    os.environ.setdefault("HSI_ACQUISITION_MODE", "thread")
     _log = open(CRASH_LOG, "w", encoding="utf-8")
     faulthandler.enable(file=_log, all_threads=True)
     qInstallMessageHandler(_qt_message)

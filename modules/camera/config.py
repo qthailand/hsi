@@ -33,6 +33,8 @@ class CameraConfig:
         camera_profile_folder: Root of the per-camera calibration folders
             (``<root>/<backend>/<model>_<serial>/`` with ``dark``, ``smile`` and ``wavelength``,
             see :class:`modules.contracts.CameraProfile`). Optional in ``camera.json``.
+        acquisition_mode: ``"thread"`` (the camera runs in the application) or ``"process"`` (in a process of
+            its own). Read when the camera is opened; ``HSI_ACQUISITION_MODE`` overrides it. Optional.
 
     ``default_gain``, ``default_exposure_ms``, ``default_bin`` and ``target_temperature_c`` are
     written back to ``camera.json`` when the user changes them, so the next start uses them.
@@ -48,3 +50,4 @@ class CameraConfig:
     sensor_pixel_size: int = 10
     target_temperature_c: float | None = None
     camera_profile_folder: str = "camera_profiles"
+    acquisition_mode: str = "thread"
