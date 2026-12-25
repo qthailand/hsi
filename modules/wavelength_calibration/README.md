@@ -10,17 +10,33 @@ Linear pixel-to-wavelength calibration of a hyperspectral spectrometer:
   peak detection (`detect_peaks`) and sub-pixel refinement (`refine_peaks`),
   **Auto Calibration** (`auto_calibrate`), and the JSON profile
   (`WavelengthCalibration.save` / `.load`).
-* **Qt widget** (`widget.py`): `WavelengthCalibrationWidget`, an embeddable panel that
-  keeps the legacy interactive workflow (grab/load image, pick row, find peaks, type
-  wavelengths, calculate, save/load profile, apply to the host).
+* **Qt widget** (`widget.py`): `WavelengthCalibrationWidget`, an embeddable panel:
+  grab/load image, pick row, auto calibrate (or find/click peaks, give wavelengths,
+  calculate), save/load profile, apply to the host.
+
+### The window
+
+Three columns with draggable separators (either side column can be folded away): controls
+(*Image*, *Peaks*, *Calibrate*), plots, and the point table with the result.
+
+* **The four plots share the pixel axis** (image, spectrum, fit, residual): same left and right
+  edges, zooming or panning one moves the others, so a line is at the same place in all four.
+* **Spectrum**: filled dot + label = identified point, open circle = peak without a wavelength.
+* **Fit**: a dashed line and label at every point the fit used; amber = residual over 2 x RMS.
+* Labels that would print over each other are hidden until you zoom in.
+* **Click a peak** to add it (snapped to the maximum) or select it; the wavelength cell offers
+  the line list, the line nearest the predicted value first. A selected point has a cursor in
+  all four plots. *Delete* removes the selected rows.
+* **Changing the row** keeps points that have a wavelength (they are still fitted for the row
+  they were picked on); bare peaks are cleared. A new image clears the table.
 
 ### Savitzky-Golay smoothing controls
 
 The widget smooths the selected row before peak picking:
 
-* **Smooth spectrum (Savitzky-Golay)** check box (default on),
-* **Smoothing window (pixels, odd)**, 3..201, default 7 (an even value is bumped to the next odd one),
-* **Smoothing polynomial order**, 1..9, default 2.
+* **Savitzky–Golay smoothing** check box (default on),
+* **Window** (pixels, odd), 3..201, default 7 (an even value is bumped to the next odd one),
+* **Order** (polynomial), 1..9, default 2.
 
 In the core, `smooth_spectrum(spectrum, window=7, polyorder=2)` forces the window odd and
 limits it to the spectrum length; the order is clamped to `window - 1`; if no window of at
@@ -29,12 +45,14 @@ spectrum: points already entered stay valid.
 
 ### Auto Calibration (anchor peaks + Hg-Ar catalog matching)
 
-1. Press *Find Peak*, then type the true wavelength of **at least 3** peaks (the *anchors*).
-2. Press *Auto Calibration* (button enabled only with an image and >= 3 complete rows).
+This is the path with **3 or more** entered wavelengths (without them see *Line lists* below).
+
+1. Press *Find peaks*, then give the true wavelength of at least 3 peaks (the *anchors*).
+2. Press *Auto calibrate*.
 3. `auto_calibrate` snaps each anchor to the detected peak within 2.5 px, fits a line
    through the anchors, predicts the wavelength of every other detected peak and accepts a
    peak when exactly one line of the catalog (`HGAR_LINES`, Hg-Ar lamp, nm in air) lies
-   within the **Auto match tolerance** (nm, default 1.0) of the prediction (a second line
+   within the **Match** tolerance (nm, default 1.0) of the prediction (a second line
    within 1.5x of the best distance makes it ambiguous and rejects it). The fit is repeated
    with the accepted lines until the assignment stops changing (max 8 rounds). Operator
    anchors are never altered or dropped.
@@ -42,12 +60,12 @@ spectrum: points already entered stay valid.
    wavelength); the status line reports how many lines were identified.
 
 `LEGACY_HGAR` (the old positional "Mercury-Argon 400+" preset) is still available through
-the *Load Mercury-Argon 400+ preset* button; it only works when the detected peaks line up
+the *Hg-Ar preset* button; it only works when the detected peaks line up
 with the preset and every assignment must be verified.
 
 ### Hardware bin is read-only
 
-The *Hardware bin of image (from camera)* box cannot be edited. It is set by
+The *Bin* box cannot be edited. It is set by
 `set_frame(frame, camera_bin)`, `set_bin(value)` or, for images loaded from disk, by the
 callable passed to `set_bin_provider()` (the file is assumed to have been taken at that
 bin). A profile stores `camera_bin`; `base_m = m / camera_bin` is the unbinned slope that HSI uses.
@@ -55,9 +73,9 @@ bin). A profile stores `camera_bin`; `base_m = m / camera_bin` is the unbinned s
 ## Requirements
 
 * Python 3, numpy, scipy (`find_peaks`, `savgol_filter`).
-* Widget only: PyQt5, pyqtgraph, OpenCV (`cv2`, image loading).
+* Widget only: PyQt5, pyqtgraph, qtawesome (icons), OpenCV (`cv2`, image loading).
 * `__requires__ = ("contracts", "image")`: the widget uses `modules.contracts.geometry.default_reference_row`
-  so that its default row equals the Smile reference row, and `modules.image.save_png` for *Export PNG…*
+  so that its default row equals the Smile reference row, and `modules.image.save_png` for *Export PNG*
   (the current image as an 8/16-bit PNG, values unscaled).
 * Importing `modules.wavelength_calibration` does **not** import PyQt5 (the widget is loaded lazily).
 
@@ -152,7 +170,7 @@ must be used from the GUI thread and starts no threads of its own.
 
 ## Apply and the per-setting store
 
-**6 · Profile → Apply & Save for this setting** applies the profile to the live HSI session and,
+**5 · Result → Apply & save** applies the profile to the live HSI session and,
 once the acquisition worker has accepted it, stores it for the image's camera setting (camera,
 index, bin, orientation, frame size) in the open camera's profile,
 `camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<N>.json`
@@ -161,7 +179,7 @@ index, bin, orientation, frame size) in the open camera's profile,
 the same setting. The scan uses it too: when streaming starts and after every bin change the
 acquisition loads the file of the current bin (if camera, index, orientation and frame size
 match; otherwise it keeps the current m/c and logs a warning). The *Image* group shows the
-setting and what is stored for it. *Save as Default* additionally makes the profile the start-up
+setting and what is stored for it. *Default* (Save as Default) additionally makes the profile the start-up
 default (unchanged).
 
 FWHM / spectral resolution moved to `modules.spectral_resolution` (pixel-integrated Gaussians,
@@ -169,7 +187,7 @@ neighbouring lines fitted together, smile-corrected row blocks).
 
 ## Export report (tab-separated)
 
-**6 · Profile → Export Report (.txt, tab-separated)** writes everything on screen to one UTF-8
+**5 · Result → Report** writes everything on screen to one UTF-8
 text file (opens in Excel/LibreOffice):
 
 | Section | Columns |
@@ -183,18 +201,19 @@ Sections without data (no fit) are omitted. Headless: `write_report(path, ...)`.
 
 ## Line lists and automatic calibration without entered wavelengths
 
-**5 · Calibrate → Line list → Load…** reads reference wavelengths from a text file (e.g.
+The list button of **3 · Calibrate** reads reference wavelengths from a text file (e.g.
 `OceanOptics_AR-2_wavelengths_nm.txt`): one value in nm per line; the first number of each line
 is used, so extra columns are fine; blank lines, headers and lines starting with `#` or `;` are
-ignored. The built-in default is the Hg-Ar list.
+ignored. The built-in default is the Hg-Ar list; the last loaded list is kept until the
+application closes.
 
-**Auto Calibration** then works in one of two ways:
+**Auto calibrate** then works in one of two ways:
 
 * **3 or more wavelengths entered in the table** - those rows are anchors; the other peaks are
-  matched to the line list within *Auto match tolerance* (nm) (unchanged behaviour).
+  matched to the line list within *Match* (nm).
 * **fewer than 3** - full search (`search_calibration`): every pair of the strongest peaks with
   every pair of listed lines proposes `λ = m·pixel + c`; the proposal explaining the most peaks
-  within *Search tolerance* (px) wins (ties: smallest residual), is refined by re-matching and
+  within *Search* (px) wins (ties: smallest residual), is refined by re-matching and
   re-fitting, and points far off the fit (a stray peak that happens to sit near a listed line)
   are dropped. Assumes wavelength increases with the pixel column (m > 0).
 

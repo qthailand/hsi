@@ -567,7 +567,7 @@ class WavelengthIntegration(Integration):
             controller.preview_thread.wavelength_applied.connect(widget.calibration_applied)
         self.host.frame_exchange.frame_ready.connect(widget.accept_snapshot)
         self.host.frame_exchange.failed.connect(widget.snapshot_failed)
-        self.host.open_widget(widget, "Wavelength Calibration", (1200, 900))
+        self.host.open_widget(widget, "Wavelength Calibration")
 
     def _apply(self, profile, widget=None):
         """Apply to the live session; once the worker accepts it, store it for the camera setting."""
