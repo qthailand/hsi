@@ -33,8 +33,9 @@ STACKS_ASKED = "--- the supervisor asks for this process's stacks before ending 
 def child(args) -> int:
     """The application, with a driver that closes it."""
     import hsi_app
-    from modules.acquisition import diagnostics
+    from modules.acquisition import deferred_log, diagnostics
     diagnostics.install("gui")                  # as hsi_app.main does; the folder comes from the parent
+    deferred_log.install()
     from PyQt5.QtCore import QTimer
     from PyQt5.QtWidgets import QApplication, QMessageBox
     from modules.compute_runtime import initialize_compute

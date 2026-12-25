@@ -76,7 +76,7 @@ KNOWN_FAILURES = {
 }
 
 PHASE_2A = ["shm_backend", "shared_blocks", "block_ownership", "frame_store", "scan_journal", "journal"]
-PHASE_2B = ["diagnostics", "process_prereqs", "ipc_messages", "acquisition_process", "acquisition_proxy", "blob_outbox", "display_ring",
+PHASE_2B = ["deferred_log", "diagnostics", "process_prereqs", "ipc_messages", "acquisition_process", "acquisition_proxy", "blob_outbox", "display_ring",
             "display_process", "camera_process", "recording_process", "recording_parity"]
 REGRESSION = ["acquisition", "app_smoke", "basic_saturation_detection", "calibration_provenance", "camera_backends",
               "camera_profile", "correction_status", "crash_guards", "dark_light_leak", "dark_temperature",

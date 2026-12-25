@@ -6,7 +6,8 @@ drift). It needs no SDK and no hardware. ``fail_open`` makes ``open()`` raise, t
 the error path of a camera that cannot start; ``closed_marker`` is a file written when the camera is closed;
 ``cooling`` gives it a settable target temperature; ``lose_after`` makes every read fail after that many frames
 (a camera that was unplugged); ``open_marker`` is a file written on every ``open``; ``pattern`` makes the frames a texture that repeats every 8 frames
-(``frame_at``) instead of the constant ``i``, so spatial and spectral parity can be checked exactly.
+(``frame_at``) instead of the constant ``i``, so spatial and spectral parity can be checked exactly; ``open_s`` is how
+long ``open`` takes (the fxo992: 2.7 s).
 """
 from __future__ import annotations
 
@@ -24,9 +25,10 @@ class SyntheticCamera(AbstractCameraBackend):
 
     def __init__(self, rate_hz: float = 100.0, rows: int = ROWS, columns: int = COLUMNS, fail_open: bool = False,
                  closed_marker: str | None = None, cooling: bool = False, lose_after: int | None = None,
-                 open_marker: str | None = None, pattern: bool = False):
+                 open_marker: str | None = None, pattern: bool = False, open_s: float = 0.0):
         super().__init__()
         self.pattern = bool(pattern)
+        self.open_s = float(open_s)
         self.cooling = bool(cooling)
         self.lose_after = lose_after
         self.open_marker = open_marker
@@ -46,6 +48,7 @@ class SyntheticCamera(AbstractCameraBackend):
     def _open_device(self):
         if self.fail_open:
             raise RuntimeError("synthetic camera: cannot open")
+        time.sleep(self.open_s)
         self.closed = False
         self.opens += 1
         if self.open_marker:

@@ -86,7 +86,7 @@ from modules.spectral_processing import LambdaBinner
 from modules.saturation_mask import scan_summary
 from modules.saturation_profile import ProfileLevelSource
 
-from . import diagnostics, memory_guard
+from . import deferred_log, diagnostics, memory_guard
 from .frame_store import format_memory_report
 from .profiler import StageProfiler
 from .recorder import ScanRecorder
@@ -1737,6 +1737,8 @@ class AcquisitionEngine:
         self._select_resolution()
 
         watch = diagnostics.SlowTurns(logger)          # where a pause that costs frames went
+        realtime = deferred_log.realtime()             # the loop queues its log lines: a slow disk must not cost frames
+        realtime.__enter__()
         try:
             while self._alive:
                 if self._stop_event.is_set():
@@ -1888,6 +1890,7 @@ class AcquisitionEngine:
             logger.exception("Acquisition loop failed")
             self.sink.error(str(exc))
         finally:
+            realtime.__exit__(None, None, None)
             try:
                 self.backend.stop_stream()
                 self.backend.close()

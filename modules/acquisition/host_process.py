@@ -43,6 +43,9 @@ from .process_env import acquisition_environment, child_environment
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_TIMEOUT_S = 3.0
+#: the same limit while a command that opens the camera runs: the GenTL library opens the fxo992 in 2.4-2.8 s holding the
+#: interpreter lock, so no thread of the process can send a heartbeat (Orin, 2026-12-24)
+OPEN_TIMEOUT_S = 20.0
 START_TIMEOUT_S = 60.0           # spawn + the engine's imports (numba, cv2, scipy: ~8 s cold on a PC)
 CALL_TIMEOUT_S = 2.0
 
@@ -99,6 +102,7 @@ class AcquisitionProcess:
         self.blobs_received = 0
         self.blobs_failed = 0
         self._pending: dict = {}                    # id -> [Event, reply or None]
+        self._opening: set = set()                  # ids of the commands that may open the camera and have no reply yet
         self._ready = threading.Event()
         self._finished = threading.Event()          # the reader has ended
         self._closing = False
@@ -127,6 +131,11 @@ class AcquisitionProcess:
     def heartbeat_age_s(self) -> float:
         """Seconds since the last heartbeat (``inf`` before the first)."""
         return time.perf_counter() - self._beat_at if self._beat_at else float("inf")
+
+    @property
+    def heartbeat_limit_s(self) -> float:
+        """The silence allowed now: ``heartbeat_timeout``, or ``OPEN_TIMEOUT_S`` while the camera is being opened."""
+        return max(self.heartbeat_timeout, OPEN_TIMEOUT_S) if self._opening else self.heartbeat_timeout
 
     def add_listener(self, listener) -> None:
         """``listener(message)`` for every event (``heartbeat``, ``error``, ``bye``... not replies), on the reader thread."""
@@ -217,6 +226,8 @@ class AcquisitionProcess:
         slot = [threading.Event(), None]
         with self._lock:
             self._pending[message_id] = slot
+            if ipc.opens_camera(type, data):        # until the reply, not until this call gives up waiting
+                self._opening.add(message_id)
         try:
             try:
                 self._commands.send(Message(type, data, id=message_id))
@@ -335,7 +346,7 @@ class AcquisitionProcess:
         """Release a blob the process will never take."""
         self._outgoing.ack(int(descriptor["id"]))
 
-    def start_engine(self, timeout: float = 10.0) -> Message:
+    def start_engine(self, timeout: float = 30.0) -> Message:
         """``start``: create the camera and run the engine (the reply says it is going, not that frames flow)."""
         return self.call(ipc.START, timeout)
 
@@ -432,6 +443,9 @@ class AcquisitionProcess:
         if message.type == ipc.REPLY:
             with self._lock:
                 slot = self._pending.get(message.reply_to)
+                if message.reply_to in self._opening:
+                    self._beat_at = time.perf_counter()     # before the short limit is back: it was silent until now
+                    self._opening.discard(message.reply_to)
             if slot is not None:
                 slot[1] = message
                 slot[0].set()
@@ -604,12 +618,12 @@ class AcquisitionProcess:
                         self._declare_dead(f"the process ended unexpectedly (exit code {code})")
                     return
                 if self.state == "ready" and not self._closing:
-                    late = self.heartbeat_age_s > self.heartbeat_timeout / 2
+                    late = self.heartbeat_age_s > self.heartbeat_limit_s / 2
                     if late and not self._late_warned:
                         logger.warning("no heartbeat from the acquisition process for %.1f s", self.heartbeat_age_s)
                     self._late_warned = late
                 if (self.state == "ready" and not self._closing
-                        and self.heartbeat_age_s > self.heartbeat_timeout):
+                        and self.heartbeat_age_s > self.heartbeat_limit_s):
                     try:                        # which side stalled: unread events mean this one was behind
                         unread = self._events.poll(0)
                     except (ChannelClosed, OSError):

@@ -250,6 +250,14 @@ Frames lost while every stage time looks normal leave a `slow frame:` line, with
 (`SlowTurns`): which step of the acquisition loop took the time, the thread's CPU time and, on Linux, its
 context switches and major page faults. At most one line a second.
 
+The acquisition loop does not write its own log lines (`modules/acquisition/deferred_log.py`): it queues them and
+the `log-writer` thread writes them, in both modes. A disk that stops for longer than the camera's buffers last
+(64 frames, 0.53 s at 121.6 Hz) would otherwise cost frames. All other threads write directly.
+
+The supervisor ends a process that sent no heartbeat for 3 s (`HEARTBEAT_TIMEOUT_S`). While a command that may open
+the camera runs (`ipc.opens_camera`: connect, start, set_bin) it allows 20 s (`OPEN_TIMEOUT_S`): the GenTL library
+holds the interpreter lock until the camera is open.
+
 ## Tests
 
 ```

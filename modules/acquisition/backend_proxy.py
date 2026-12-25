@@ -183,7 +183,7 @@ class BackendProxy:
 
     def set_bin(self, bin_value: int) -> None:
         """Set the hardware bin (the engine must not be running: use ``request_bin`` then)."""
-        self.process.camera_call("set_bin", int(bin_value))
+        self.process.camera_call("set_bin", int(bin_value), timeout=30.0)     # it opens the camera when it is closed
 
     def set_dark_enabled(self, enabled: bool) -> None:
         """Turn the dark subtraction in the process on or off."""

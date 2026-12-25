@@ -149,9 +149,10 @@ def apply_app_icon(app, path: Path = APP_ICON) -> bool:
 def main():
     install_excepthook()
     # logs/ keeps what a crash or a hang leaves behind (this process and the acquisition process, which inherits the name)
-    from modules.acquisition import diagnostics
+    from modules.acquisition import deferred_log, diagnostics
     os.environ.setdefault(diagnostics.ENV, str(Path(__file__).resolve().parent / "logs"))
     diagnostics.install("gui")
+    deferred_log.install()          # thread mode: the acquisition loop of this process must not wait for a log file
     from modules.compute_runtime import initialize_compute
     initialize_compute()
     _init_pyqtgraph_theme()

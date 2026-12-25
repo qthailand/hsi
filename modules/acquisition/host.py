@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import diagnostics, ipc, sink_codec
+from . import deferred_log, diagnostics, ipc, sink_codec
 from .blob_pool import BlobError, BlobPoolFull, BlobReceiver, BlobSender
 from .camera_status import CAMERA_READINGS, describe_backend, fit, status_of
 from .display_ring import OVERSIZE, PUBLISHED, DisplayRingWriter, GenerationMismatch
@@ -69,6 +69,7 @@ STOP_TIMEOUT_S = 8.0           # a worker that has not ended this long after "st
 
 # diagnostics (the files of modules.acquisition.diagnostics; the supervisor gives up on a heartbeat older than 3 s)
 STALL_DUMP_S = 1.5             # no beat for this long: every thread's stack goes to the crash file
+OPEN_STALL_DUMP_S = 10.0       # ... during a command that may open the camera (the fxo992: 2.8 s without a beat)
 HEARTBEAT_LATE_S = 1.0         # a beat this late is logged, with the last command
 SLOW_COMMAND_S = 0.5           # a command that took this long is logged
 _FREQUENT_COMMANDS = (ipc.PING, ipc.BLOB_ACK, ipc.DISPLAY_ATTACH, ipc.REC_ACK, ipc.REC_RELEASE)
@@ -772,6 +773,8 @@ class AcquisitionHost:
                         if message.type not in _FREQUENT_COMMANDS:
                             logger.info("command %s", self._last_command)
                         began = time.perf_counter()
+                        if ipc.opens_camera(message.type, message.data):
+                            diagnostics.arm_stall_dump(OPEN_STALL_DUMP_S)       # until the next beat
                         try:
                             self._handle(message)
                         except Exception as exc:                          # a bad command must not take the host down
@@ -818,6 +821,7 @@ def run_host(commands_connection, events_connection, spec: HostSpec, display_loc
     """``multiprocessing`` target: serve until shutdown, then end the process (a stuck worker cannot keep it alive)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     diagnostics.install("acquisition")
+    deferred_log.install()                                  # after the handlers: the engine must not wait for them
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)        # Ctrl-C in the GUI's console is the GUI's: we end by pipe EOF
     except (ValueError, OSError):
@@ -832,6 +836,7 @@ def run_host(commands_connection, events_connection, spec: HostSpec, display_loc
     finally:
         logger.info("the acquisition process ends with code %s", code)
         diagnostics.disarm_stall_dump()
+        deferred_log.drain()
         logging.shutdown()
         sys.stdout.flush()
         sys.stderr.flush()

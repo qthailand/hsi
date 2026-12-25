@@ -290,7 +290,7 @@ class ScanRecorder:
         if factors is not None:
             factors = np.array(factors, dtype=np.float32, order='C')   # a private, read-only copy
             factors.setflags(write=False)
-        to_close, started = [], None
+        to_close, started, unfit = [], None, None
         with self._lock:
             if active and not self._enabled:
                 if self._storage is not None:
@@ -299,7 +299,6 @@ class ScanRecorder:
                 if storage is not None:
                     unfit = storage.fits(factors)
                     if unfit:
-                        logger.warning("Prepared frame storage not used (%s): recording dynamically", unfit)
                         to_close.append(storage)
                         storage = None
                 self._storage = started = storage
@@ -327,6 +326,8 @@ class ScanRecorder:
                 self.factor_error = None
                 self.stop_reason = None
             self._enabled = bool(active)
+        if unfit:                               # not under the lock: the loop takes it for every frame
+            logger.warning("Prepared frame storage not used (%s): recording dynamically", unfit)
         for storage in to_close:
             storage.close()
         if started is not None:

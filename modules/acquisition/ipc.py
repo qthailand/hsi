@@ -77,6 +77,12 @@ STATUS, BLOB_DONE = "status", "blob_done"
 #: Camera calls a ``camera`` command may make (name -> argument kinds). ``set_bin`` is refused while the engine runs
 #: (use the ``request_bin`` request then: the engine applies it between frames).
 CAMERA_CALLS = {"set_bin": ("int",), "set_dark_enabled": ("bool",), "clear_dark_reference": ()}
+
+
+def opens_camera(type: str, data: dict) -> bool:
+    """True for a command that may open the camera: the process sends no heartbeat while the vendor library does it."""
+    return type in (CONNECT, START) or (type == CAMERA and data.get("name") == "set_bin")
+
 #: Argument kinds of a request: ``bool``, ``range`` (``None`` or ``[low, high]``) are new in 2B.3.
 REQUESTS.update({"set_geometry": ("bool", "bool"), "set_raw_inverted": ("bool",), "set_saturation_tracking": ("bool",),
                  "request_target_temperature": ("float",), "request_wavelength_range": ("range",),
