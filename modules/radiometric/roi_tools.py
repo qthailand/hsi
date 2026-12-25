@@ -1035,6 +1035,7 @@ class QcItem:
 
     level: str
     text: str
+    code: str = ""              # which check, for a view that draws it instead of writing the text
 
 
 @dataclass(frozen=True)
@@ -1085,30 +1086,32 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
                "spectral_threshold_deg": cleanup.spectral_threshold_deg,
                "final_px": cleanup.final_px, "lines": h, "saturation_source": saturation_source}
     if cleanup.drawn_px == 0:
-        return RoiQuality((QcItem("error", "No ROI drawn yet"),), numbers)
+        return RoiQuality((QcItem("error", "No ROI drawn yet", "no_roi"),), numbers)
     sat_fraction = cleanup.saturated_px / max(cleanup.drawn_px, 1)
     if sat_fraction > 0.5:
-        items.append(QcItem("error", f"{sat_fraction:.0%} of the ROI is saturated: re-scan with a shorter exposure"))
+        items.append(QcItem("error", f"{sat_fraction:.0%} of the ROI is saturated: re-scan with a shorter exposure",
+                            "saturated"))
     elif cleanup.saturated_px:
-        items.append(QcItem("warn", f"{cleanup.saturated_px} saturated pixels excluded"))
+        items.append(QcItem("warn", f"{cleanup.saturated_px} saturated pixels excluded", "saturated"))
     if saturation_source == "unknown":
-        items.append(QcItem("warn", "Saturation level unknown: saturated pixels cannot be excluded"))
+        items.append(QcItem("warn", "Saturation level unknown: saturated pixels cannot be excluded",
+                            "saturation_unknown"))
     if cleanup.rows_left_out:
         rows_out = cleanup.rows_left_out
         numbers["rows_left_out"] = len(rows_out)
         items.append(QcItem("warn", f"{len(rows_out)} slit rows ({rows_out[0]}-{rows_out[-1]}) left out as a "
                                     "separate band (holder, bevel or label rows): they get the factors of the "
-                                    "nearest ROI row"))
+                                    "nearest ROI row", "rows_left_out"))
     if cleanup.background_removed_px:
         items.append(QcItem("ok", f"{cleanup.background_removed_px} px of the mount or floor around the "
-                                  "target left out"))
+                                  "target left out", "background"))
     gated = (cleanup.gate_removed_px + cleanup.spectral_removed_px) / max(cleanup.drawn_px, 1)
     numbers["gated_fraction"] = round(float(gated), 4)
     if gated > 0.15:
         items.append(QcItem("warn", f"{gated:.0%} of the ROI left out as unevenly lit or other material "
-                                    "(red): check the panel for shadow, dirt or a label"))
+                                    "(red): check the panel for shadow, dirt or a label", "gated"))
     if cleanup.final_px == 0:
-        items.append(QcItem("error", "No usable pixels left after the clean-up (inset, row gate)"))
+        items.append(QcItem("error", "No usable pixels left after the clean-up (inset, row gate)", "empty"))
         return RoiQuality(tuple(items), numbers)
 
     rows = np.where(m.any(axis=1))[0]
@@ -1120,13 +1123,13 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
                    row_coverage=round(float(coverage), 4))
     text = f"ROI covers {rows.size}/{h} slit rows ({coverage:.0%}), rows {rows.min()}-{rows.max()}"
     if coverage < 0.9:
-        items.append(QcItem("warn", text + ": rows outside get the factors of the nearest ROI rows"))
+        items.append(QcItem("warn", text + ": rows outside get the factors of the nearest ROI rows", "coverage"))
     else:
-        items.append(QcItem("ok", text))
+        items.append(QcItem("ok", text, "coverage"))
     if per_row.min() < min_px_per_row:
-        items.append(QcItem("warn", f"Some slit rows have only {per_row.min()} ROI pixels (< {min_px_per_row}): noisy factors"))
+        items.append(QcItem("warn", f"Some slit rows have only {per_row.min()} ROI pixels (< {min_px_per_row}): noisy factors", "sparse_rows"))
     if cols.size < 20:
-        items.append(QcItem("warn", f"Only {cols.size} scan frames in the ROI: scan the panel longer"))
+        items.append(QcItem("warn", f"Only {cols.size} scan frames in the ROI: scan the panel longer", "short_scan"))
 
     rr, cc = np.nonzero(m)
     if rr.size > max_samples:
@@ -1144,11 +1147,11 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
         p99 = float(np.nanpercentile(spectra[:, peak_band], 99)) / level
         numbers["peak_signal_fraction"] = round(p99, 4)
         if p99 < 0.30:
-            items.append(QcItem("warn", f"Peak signal only {p99:.0%} of saturation: low SNR, raise the exposure"))
+            items.append(QcItem("warn", f"Peak signal only {p99:.0%} of saturation: low SNR, raise the exposure", "signal"))
         elif p99 > 0.90:
-            items.append(QcItem("warn", f"Peak signal {p99:.0%} of saturation: close to non-linearity"))
+            items.append(QcItem("warn", f"Peak signal {p99:.0%} of saturation: close to non-linearity", "signal"))
         else:
-            items.append(QcItem("ok", f"Peak signal {p99:.0%} of saturation"))
+            items.append(QcItem("ok", f"Peak signal {p99:.0%} of saturation", "signal"))
 
     b = np.asarray(brightness, dtype=np.float64)
     cvs = []
@@ -1160,9 +1163,9 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
         cv = float(np.median(cvs))
         numbers["row_cv"] = round(cv, 5)
         if cv > 0.02:
-            items.append(QcItem("warn", f"Uneven along the scan: row CV {cv:.1%} (dust, shadow or tilt)"))
+            items.append(QcItem("warn", f"Uneven along the scan: row CV {cv:.1%} (dust, shadow or tilt)", "evenness"))
         else:
-            items.append(QcItem("ok", f"Uniform along the scan: row CV {cv:.1%}"))
+            items.append(QcItem("ok", f"Uniform along the scan: row CV {cv:.1%}", "evenness"))
 
     sel = _band_selection(wavelengths)
     sub = spectra[:, sel]
@@ -1179,7 +1182,7 @@ def assess_roi(cleanup: CleanupResult, cube, wavelengths, brightness, *, saturat
             numbers["angle_p99_deg"] = round(p99a, 3)
             if p99a > 1.5:
                 items.append(QcItem("warn", f"Spectra not homogeneous: 99 % within {p99a:.1f} deg "
-                                            "(another material or edge pixels inside?)"))
+                                            "(another material or edge pixels inside?)", "spectral"))
             else:
-                items.append(QcItem("ok", f"Spectrally homogeneous: 99 % within {p99a:.2f} deg"))
+                items.append(QcItem("ok", f"Spectrally homogeneous: 99 % within {p99a:.2f} deg", "spectral"))
     return RoiQuality(tuple(items), numbers)

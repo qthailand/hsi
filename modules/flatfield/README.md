@@ -12,6 +12,8 @@ dividing a scan by it evens the rows out.
 | `apply_flatfield(cube, profile)` | divides a cube by the profile, in row chunks |
 | `evening_factors(profile)`, `check_profile(profile)` | factors to multiply by; validation of a profile array |
 | `FlatFieldStore` | keeps profiles per camera, finds the newest one that fits a scan (`find`), reports the one for a bin (`status`) |
+| `quality_panel.QualityPanel` | the *Quality checks* of the flat-field and *Combine* windows: status ring, problem lines, one gauge per check |
+| `workbench_style` | dark palette, plot and button styles of the *Combine* window (one meaning per colour) |
 | `FlatFieldProfile`, `FlatFieldMatch`, `flatfield_mismatch` | a stored profile; the result of `find`; why a profile does not fit a scan |
 | `dialog.FlatFieldDialog`, `dialog.FlatFieldViewDialog` | *Save as Flat-field Profile* and the profile viewer (Qt, imported on use) |
 
@@ -26,9 +28,19 @@ A row whose broadband response differs from what its neighbours predict by more 
 `effective_seam_window`): on a short ROI a window reaching across the slit would read the falloff
 towards its ends as joints. The window used is returned as `seam_window`.
 
+### Detect
+
+*Detect* in `FlatFieldDialog` finds every bright, even-coloured strip that runs from the top to the
+bottom of the image (`strips.find_areas`): straight, tilted, curved or zigzag, one or several.
+Backgrounds and wide boards are not taken. All areas found are selected, each framed with a box;
+the box's ✕ deletes the area (only *Detect* again brings it back). Areas of different brightness
+are cleaned one by one and brought to one level before the fit.
+
 ## Requirements
 
 * NumPy (core and store); PyQt5 and Matplotlib for the dialogs only.
+* OpenCV (`strips`, the dialog's *Detect*).
+* qtawesome (the dialogs' Font Awesome icons).
 * `modules.radiometric` (`__requires__ = ("radiometric",)`): the `ReferenceKey` a profile
   belongs to, and the reference dialog the flat-field dialog extends.
 
@@ -70,6 +82,7 @@ scan just finished; the Flat-field status card reports and shows the profile of 
       profile.npy               (lines, bands) float32
       profile.wavelength.npy    (bands,) float64 band centres, nm
       roi_mask.npy              bool (lines, samples) ROI of the flat-field scan
+      preview.npy               uint8 (lines, frames) picture of the ROI's rectangle, shown by the Combine window
   <folder>/history/flat_.../    profiles a newer one of the same setting replaced
   ```
 

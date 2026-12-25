@@ -538,7 +538,9 @@ class RadiometricReferenceDialog(QDialog):
             for widget in (self.auto_threshold_box, self.threshold_spin):
                 widget.blockSignals(False)
             self._roi_note = note
-            if kind == "spectral":
+            if self._restore_own_selection(kind, geometry):
+                pass
+            elif kind == "spectral":
                 self._remove_selector()
                 self._seeds, self._spectral = list(seeds), spectral.copy()
             elif kind in ("rect", "ellipse", "polygon") and geometry is not None:
@@ -551,6 +553,10 @@ class RadiometricReferenceDialog(QDialog):
         finally:
             self._restoring = False
         self._committed = self._snapshot()
+
+    def _restore_own_selection(self, kind, geometry) -> bool:
+        """Undo hook for a subclass with a selection kind of its own; True when it restored it."""
+        return False
 
     def clear_roi(self):
         """Remove the ROI (the current tool stays selected)."""
@@ -810,20 +816,29 @@ class RadiometricReferenceDialog(QDialog):
     def _update_roi(self, redraw: bool = True):
         if redraw or self.cleanup is None:
             self.drawn = self._drawn_mask()
-            gate = self.gate_spin.value() / 100.0
-            seed_rows = [s[0] for s in self._seeds if s[2] == "+"]
-            self.cleanup = rt.clean_mask(self.drawn, self.brightness, self.saturated,
-                                         inset_px=self.inset_spin.value(), row_tolerance=gate if gate > 0 else None,
-                                         index=self._index, spectral=self.spectral_gate_box.isChecked(),
-                                         seed_rows=seed_rows)
-            self.quality = rt.assess_roi(self.cleanup, self.cube, self.wavelengths, self.brightness,
-                                         saturation_source=self.saturation_source, ceiling=self.ceiling,
-                                         full_scale=self.metadata.get("full_scale"))
+            self.cleanup = self._clean(self.drawn)
+            self.quality = self._assess()
             self._update_auto_window()
             self._draw_overlay()
             self._draw_spectrum()
             self._commit()
         self._show_quality()
+
+    def _clean(self, drawn) -> rt.CleanupResult:
+        """:func:`~modules.radiometric.roi_tools.clean_mask` with the dialog's settings."""
+        gate = self.gate_spin.value() / 100.0
+        seed_rows = [s[0] for s in self._seeds if s[2] == "+"]
+        return rt.clean_mask(drawn, self.brightness, self.saturated,
+                             inset_px=self.inset_spin.value(), row_tolerance=gate if gate > 0 else None,
+                             index=self._index, spectral=self.spectral_gate_box.isChecked(),
+                             seed_rows=seed_rows)
+
+    def _assess(self, cube=None, brightness=None) -> rt.RoiQuality:
+        """:func:`~modules.radiometric.roi_tools.assess_roi` of the cleaned ROI."""
+        return rt.assess_roi(self.cleanup, self.cube if cube is None else cube, self.wavelengths,
+                             self.brightness if brightness is None else brightness,
+                             saturation_source=self.saturation_source, ceiling=self.ceiling,
+                             full_scale=self.metadata.get("full_scale"))
 
     def recommended_window(self) -> int:
         """Averaging window (rows) for the current ROI: ``ceil(AUTO_WINDOW_PIXELS / median pixels

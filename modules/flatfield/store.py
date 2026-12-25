@@ -13,6 +13,8 @@ Layout of a store folder (in the application: the camera profile's ``flatfield/`
                                        combining works on; older profiles: rebuilt from seam_rows)
             roi_mask.npy               bool (lines, samples) ROI of the flat-field scan (not for a
                                        combined profile)
+            preview.npy                uint8 (lines, frames): the ROI's rectangle of the scan's
+                                       broadband image, shown by the combine window
         history/flat_.../            profiles a newer one of the same setting replaced
 
 The folder holds only profiles in use: saving a profile moves every older one whose setting it
@@ -65,7 +67,7 @@ from .core import DEFAULT_COMBINE_PAD, _gaps, check_profile, combine_flatfields,
 logger = logging.getLogger(__name__)
 
 __all__ = ["FlatFieldProfile", "FlatFieldStore", "FlatFieldMatch", "flatfield_mismatch", "next_scan_text",
-           "plan_for_result", "FLATFIELD_FORMAT_VERSION", "HISTORY_FOLDER"]
+           "plan_for_result", "area_columns", "area_preview", "FLATFIELD_FORMAT_VERSION", "HISTORY_FOLDER"]
 
 #: ``format_version`` of ``flatfield.json``.
 FLATFIELD_FORMAT_VERSION = 1
@@ -79,6 +81,7 @@ _INFO_FILE = "flatfield.json"
 _PROFILE_FILE = "profile.npy"
 _MEASURED_FILE = "profile.measured.npy"
 _MASK_FILE = "roi_mask.npy"
+_PREVIEW_FILE = "preview.npy"
 
 
 def _comparable(key: ReferenceKey) -> ReferenceKey:
@@ -126,6 +129,21 @@ def next_scan_text(plan: Optional[dict], leave_one_out: Optional[float] = None,
     nxt = ", ".join(str(r) for r in plan.get("joints_next") or [])
     return "todo", (f"Next scan: move the target {abs(shift)} rows {'→' if shift > 0 else '←'}"
                     + (f" (joints to rows {nxt})" if nxt else ""))
+
+
+def area_columns(mask, margin: int = 4) -> Tuple[int, int]:
+    """``(first, stop)`` scan frames of the rectangle round ``mask`` ``(lines, samples)``, with a margin."""
+    columns = np.where(np.asarray(mask, dtype=bool).any(axis=0))[0]
+    return max(0, int(columns[0]) - margin), min(np.shape(mask)[1], int(columns[-1]) + 1 + margin)
+
+
+def area_preview(brightness, mask) -> np.ndarray:
+    """The picture kept with a single scan: its ``brightness`` ``(lines, samples)`` cut to
+    :func:`area_columns` of ``mask`` and stretched to uint8 (99.5th percentile = 255)."""
+    first, stop = area_columns(mask)
+    part = np.nan_to_num(np.asarray(brightness, dtype=np.float32)[:, first:stop])
+    top = float(np.percentile(part, 99.5))
+    return np.clip(part * (255.0 / top if top > 0 else 0.0), 0, 255).astype(np.uint8)
 
 
 def _ranges(rows) -> List[List[int]]:
@@ -243,6 +261,11 @@ class FlatFieldProfile:
         """Ids of the scans this profile combines (empty: a single scan)."""
         return tuple(str(i) for i in (self.info.get("combined_from") or ()))
 
+    def preview(self) -> Optional[np.ndarray]:
+        """:func:`area_preview` stored with the scan, or ``None`` (combined or older profile)."""
+        path = self.files / _PREVIEW_FILE
+        return np.load(path) if path.is_file() else None
+
     def roi_mask(self) -> np.ndarray:
         """Boolean ROI ``(lines, samples)`` of the flat-field scan.
 
@@ -316,7 +339,7 @@ class FlatFieldStore:
     def save(self, profile, key: ReferenceKey, *, mask, coverage: Optional[float] = None,
              info: Optional[dict] = None, acquired_at=None,
              sensor_temperature_c: Optional[float] = None,
-             created_at: Optional[datetime.datetime] = None, measured=None) -> FlatFieldProfile:
+             created_at: Optional[datetime.datetime] = None, measured=None, preview=None) -> FlatFieldProfile:
         """Store a new profile.
 
         Args:
@@ -330,6 +353,7 @@ class FlatFieldStore:
             measured: The profile before its gaps were filled (``compute_flatfield(...)["measured"]``):
                 ``(lines, bands)``, NaN where not measured, positive elsewhere. Stored as
                 ``profile.measured.npy``.
+            preview: :func:`area_preview` of the scan, stored as ``preview.npy``.
             info: Further JSON-serialisable data (target, seam rows, source cube, ...).
             acquired_at: When the target was scanned (ISO text or datetime). Default: ``created_at``.
             sensor_temperature_c: Mean sensor temperature of the flat-field scan (degrees C,
@@ -394,6 +418,8 @@ class FlatFieldStore:
                 np.save(staging / _MASK_FILE, mask)
             if measured is not None:
                 np.save(staging / _MEASURED_FILE, measured)
+            if preview is not None:
+                np.save(staging / _PREVIEW_FILE, np.asarray(preview, dtype=np.uint8))
             for n in range(1, 1000):
                 profile_id = base if n == 1 else f"{base}_{n}"
                 target = self.folder / profile_id
