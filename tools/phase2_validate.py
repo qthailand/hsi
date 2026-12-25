@@ -71,8 +71,6 @@ KNOWN_FAILURES = {
     "tests/test_app_smoke.py::test_every_registered_module_opens_inside_the_shell": (False,
         "Left contains 2 more items, first extra item: 'Focus Map (bar target)'"),
     "tests/test_smile_runtime.py::test_integration_source_order_and_syntax": (True, "charmap"),       # Windows only
-    "tests/test_module_contract.py::test_static_rules[radiometric]": (False,
-        """assert not ["R2: imports ['acquisition'] but __requires__ does not list them"]"""),
 }
 
 PHASE_2A = ["shm_backend", "shared_blocks", "block_ownership", "frame_store", "scan_journal", "journal"]
@@ -1007,18 +1005,6 @@ def left_behind(check: Check, done: dict) -> None:
         check.status, check.result["known"] = FAIL, False
 
 
-def known_audit(stdout: str, stderr: str) -> bool:
-    """module_audit failed with exactly the accepted issue: one R2 of modules/radiometric and nothing else."""
-    module, issues = "", []
-    for line in stdout.splitlines():
-        if re.match(r"\s+- ", line):
-            issues.append((module, line.strip()))
-        elif line.split():
-            module = line.split()[0]
-    return (len(issues) == 1 and issues[0][0] == "radiometric" and issues[0][1].startswith("- R2:")
-            and "'acquisition'" in issues[0][1] and "Dependency cycle" not in stdout and "Traceback" not in stderr)
-
-
 def compare_modes(check: Check, run_dir: Path) -> None:
     """The facts process_recording_check writes must agree between the two modes (its own docstring: compare them)."""
     reports = run_dir / "reports"
@@ -1181,8 +1167,6 @@ def run_tool(check: Check, env: dict, args, run_dir: Path, guard: ConfigGuard) -
         else:
             failed = [line for line in tail if line.startswith(("FAIL", "ERROR", "worker failed", "NOT"))]
             check.status, check.note = FAIL, f"exit code {done['code']}: " + " | ".join((failed or tail[-2:])[:3])[:300]
-            if check.tool == "module_audit.py" and known_audit(done["stdout"], done["stderr"]):
-                check.note, check.result["known"] = "R2 of modules/radiometric: known at the baseline", True
     try:
         judge_report(check, done, run_dir)
     except Exception as exc:

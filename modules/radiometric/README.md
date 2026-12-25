@@ -106,7 +106,8 @@ the table's).
 * `roi_tools` also needs OpenCV (`cv2`: contour and shape fitting, path simplification) and
   `matplotlib.path` (polygon rasterisation; no Qt). It is imported only by the dialog and by
   callers that import `modules.radiometric.roi_tools`.
-* `modules.cube_io` (ENVI header parsing and band reading): `__requires__ = ('cube_io',)`.
+* `__requires__ = ('acquisition', 'cube_io')`: `modules.cube_io` (ENVI header parsing and band reading) and
+  `modules.acquisition.memory_guard` (free memory, imported only when a reflectance cube is about to be made).
 * PyQt5, matplotlib and `spectral` only for the GUI classes; they are loaded lazily, so
   `import modules.radiometric` does not import PyQt5.
 
